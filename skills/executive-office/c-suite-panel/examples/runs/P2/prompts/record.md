@@ -10,6 +10,7 @@ Task: record. Depth: board. Date: 2026-12-09. Research: off. Models: seats sonne
 
 INPUT FILES:
 - /home/user/agent-skills/skills/executive-office/c-suite-panel/examples/runs/P2/out/accuracy.md
+- /home/user/agent-skills/skills/executive-office/c-suite-panel/examples/runs/P2/out/ceo-pivots.md
 - /home/user/agent-skills/skills/executive-office/c-suite-panel/examples/runs/P2/out/ceo.md
 - /home/user/agent-skills/skills/executive-office/c-suite-panel/examples/runs/P2/out/frame.md
 - /home/user/agent-skills/skills/executive-office/c-suite-panel/examples/runs/P2/out/intake.md
