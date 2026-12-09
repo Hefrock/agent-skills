@@ -8,7 +8,7 @@ description: >-
 
 Structured decision support informed by how health-system executives judge proposals. It is **not** a simulation of a real board, never models named individuals, and never sees PHI or confidential institutional content.
 
-**Status: v0, built 2026-12-09, one venue (the health-system executive committee).** Every mode has run end to end on synthetic proposals and the contract and comparison evals are recorded in `references/eval-history.md` with their data in `examples/`. **Not yet marked usable:** that waits for J. to review two full-board transcripts. Venue structure is an assumption, not confirmed against any real institution.
+**Status: v0, built and evaluated 2026-12-09, one venue (the health-system executive committee).** Every mode ran end to end on synthetic proposals. Contract cases: 11 of 12 pass (T3, the clean yes, fails: the CEO still adds conditions). The full board beat one strong prompt on objection coverage in 4 of 5 proposals, narrowly and at about 30 times the calls. Details and limits: `references/eval-history.md`. **Not yet marked usable:** that waits for J. to review two full-board transcripts. Venue structure is an assumption, not confirmed against any real institution.
 
 **Design rule above all others:** each seat is defined by what it is accountable for and what evidence it requires (`references/seats/*.md`), not by a persona's voice.
 
