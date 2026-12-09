@@ -166,3 +166,10 @@ One line of context, one specific question, one requested date. No apology, no r
 
 | Stakeholder | Role in the decision (decides, approves, consulted, informed) | Likely concern | Evidence that addresses it | Status | Next contact |
 |---|---|---|---|---|---|
+
+## Pairing with c-suite-panel
+
+When a project came through the c-suite-panel skill (`${CLAUDE_SKILL_DIR}/../c-suite-panel/SKILL.md`), start from its outputs instead of re-interviewing:
+- Its **relentless handoff** rows (gates, conditions, open asks, each with holder role, date requested, check date and next rung) are open asks: age them and put them on the ladder like any other.
+- Its **pre-meeting** rows map onto the stakeholder map above: role, the ask, likely objection, the evidence that answers it, and contact order.
+- A panel gate (e.g. "security review complete") is a review, not an obstacle: the hard guardrails apply, so speed it up, never route around it.
