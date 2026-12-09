@@ -255,6 +255,24 @@
         "./executive-office/relentless-project-advisor"
       ],
       "homepage": "https://github.com/Hefrock/agent-skills"
+    },
+    {
+      "name": "c-suite-panel",
+      "description": "Reviews a health-system proposal through isolated executive seats (CEO, CFO, CIO, CMIO/CHIO, CNO, plus topic-triggered COO, CISO, legal/compliance, CMO, quality officer and frontline-clinician and patient voices) and returns a decision record, an optional pitch prep pack and open asks for relentless-project-advisor. The CEO decides under hard limits; CISO and legal gates cannot be waived; a separate patient-safety check holds a veto only the human can clear. Runs 4 tool-scoped subagents. Synthetic or non-confidential content only. Status: v0, one venue. Part of the executive-office section.",
+      "author": { "name": "Hefrock" },
+      "category": "executive-office",
+      "source": "./skills",
+      "strict": false,
+      "skills": [
+        "./executive-office/c-suite-panel"
+      ],
+      "agents": [
+        "./executive-office/c-suite-panel/agents/panel-seat.md",
+        "./executive-office/c-suite-panel/agents/panel-chair.md",
+        "./executive-office/c-suite-panel/agents/panel-ceo.md",
+        "./executive-office/c-suite-panel/agents/panel-safety-check.md"
+      ],
+      "homepage": "https://github.com/Hefrock/agent-skills"
     }
   ]
 }

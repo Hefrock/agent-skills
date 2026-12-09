@@ -1,6 +1,6 @@
 # Contributing a new skill
 
-This repo follows the open [Agent Skills standard](https://agentskills.io) — every skill is a self-contained folder with a `SKILL.md` file, kept flat under `skills/` (no category subfolders). Categorization lives in this README and in `.claude-plugin/marketplace.json`, not in the directory tree.
+This repo follows the open [Agent Skills standard](https://agentskills.io) — every skill is a self-contained folder with a `SKILL.md` file, kept flat under `skills/` (no category subfolders). The one exception is a **section**: a folder under `skills/` with a `README.md` and no `SKILL.md`, holding a small group of skills that hand work to each other (today only `skills/executive-office/`). Add a section only when its skills share a handoff contract, not to categorize. CI discovers skills one level inside a section; register them in `marketplace.json` with their full path, e.g. `"./executive-office/c-suite-panel"`, and point agent files at `${CLAUDE_PLUGIN_ROOT}/executive-office/<skill>/...`. Categorization lives in this README and in `.claude-plugin/marketplace.json`, not in the directory tree.
 
 ## Steps
 
