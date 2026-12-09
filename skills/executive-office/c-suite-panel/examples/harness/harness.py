@@ -83,6 +83,7 @@ def main():
     ap.add_argument("--register")
     ap.add_argument("--depth", default="board")
     ap.add_argument("--user-note", default="")
+    ap.add_argument("--outputs", default="")
     ap.add_argument("--voting", default="", help="comma-separated voting seats (for summarize/ceo/accuracy)")
     ap.add_argument("--voices", default="", help="comma-separated non-voting voices")
     a = ap.parse_args()
@@ -146,7 +147,9 @@ def main():
         write_prompt(c, "record", "panel-chair",
                      f"Task: record. Depth: {a.depth}. Date: 2026-12-09. Research: off. Models: seats sonnet, CEO opus, chair sonnet, "
                      "safety check haiku (different Claude model, not vendor-independent). Assemble the decision record from these run files. "
-                     "Use the intake file for who sat and why.", [f for f in extra if not f.endswith("/record.md")])
+                     "Use the intake file for who sat and why. If ceo-revised.md exists it is the final decision; ceo.md is the first draft "
+                     "and accuracy.md the chair's flags on it." + (f" Also produce these requested outputs after the record: {a.outputs}." if a.outputs else ""),
+                     [f for f in extra if not f.endswith("/record.md") and "-v1.md" not in f])
     else:
         raise SystemExit(f"unknown step {a.step}")
 
