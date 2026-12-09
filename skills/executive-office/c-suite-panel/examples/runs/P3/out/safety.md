@@ -1,16 +1,20 @@
-Veto: yes
-Mechanism: A patient with a new or worsening symptom self-books a routine follow-up or annual slot in the portal -> the portal flow as framed has no symptom question, no redirect to same-day or phone care, and no stated route to a person at the point of booking -> the visit sits weeks out in a routine slot and the new problem is not evaluated when it needed prompt review -> delayed diagnosis or treatment of a condition that needed earlier care.
-Severity: Delayed evaluation of a new symptom by weeks. Plausible worst outcome: delayed diagnosis of a serious condition (for example, a cardiac or cancer warning sign) that was booked as a routine visit.
-Evidence: Framing: "Visit types limited to established patients and routine visits (routine follow-up and annual visits)." The portal offers only these types, so a patient with a new problem must choose a routine type or call. Framing: "Providers keep control of which slots are open." This controls the supply of slots, not what a patient books into, so it does not screen intent. CMO memo: "The framing does not say how those cases are caught or who is accountable for them," referring to a patient who "self-books a routine slot while having a new problem." CMIO memo: "patients may book visit types or lengths that do not fit the clinician's template." Patient-voice memo: "A patient who picks the wrong visit type ... ends up with a wasted visit or a missed one." Assessment: no control in the proposal closes this path. The scope limit controls which categories exist, not whether a patient's symptom fits them.
-What would clear it: A written booking-screen rule, reviewed by the CMIO and the primary-care medical director, that (a) asks at booking whether there is any new, worsening or urgent symptom and, if yes, stops self-booking and routes the patient to same-day or phone care with a visible route; and (b) states in plain language what routine and annual visits are and are not for. Add a named clinician who reviews routine bookings flagged for new-problem content in the first 8 to 12 weeks, with a documented path to re-triage. Evidence that clears it: the screen tested in a non-production environment, with the wording shown to patients.
+# Patient-safety check
+
+Model: claude-haiku-5-5, fresh context, separate from the seats and the CEO. Labelled **not vendor-independent**.
+
+Veto: no
+
+Evidence: The framing scopes the change to "established patients and routine visits (routine follow-up and annual visits)" and states "Providers keep control of which slots are open." The CMIO memo confirms the design: "providers still in control of open slots." The CMO memo says the scope "fits ordinary practice." No seat memo describes a failure path that the proposal itself opens to patient harm that the phone route does not already allow.
+
+Status quo compared against: Phone-only scheduling (option a). Patients book by phone today, including a routine visit for a new symptom, so a portal that allows the same booking does not add that failure path. The one difference a reader might point to is that the portal may remove a human question at booking ("what is this for?"). The framing does not say whether phone booking asks a reason or triages visit type, so I cannot show the portal is more likely to misroute a patient than the phone is. That leaves the mechanism below as a condition, not a veto.
+
 Near-misses considered and not vetoed:
-- Wrong-length slot for an annual visit leads to a rushed visit: real workflow problem, but no specific clinical failure is shown, and providers control slot templates. Belongs to the CMIO's workflow concern.
-- Phone scheduling reduced for patients without portal access: the framing lists phone-only as option (a) and does not propose removing phone. Not credible from the framing, though phone continuity should be a condition of go-live.
-- Patient cannot tell a booking went through or cannot cancel, leading to a missed follow-up: real usability risk, but the framing does not describe confirmation or cancellation behaviour, so no specific failure path is shown.
-- Slow same-day closure of slots on a short-staffed day: a capacity concern with no specific failure path to a patient shown.
-- Per-clinic off-switch does not work: a governance gap, but the switch-off is asserted, not shown to fail, and no patient-facing failure follows from it alone.
-- Portal data exposure or identity-proofing gaps: privacy and security risk, not patient-care harm under this check's bar. Belongs to the CISO seat.
-- Contract, cost, training and staffing risks: not patient harm under this check's bar. Belong to the seats.
-- Peer-use claims: asserted, and not a harm mechanism.
-No other reviewer's safety verdict is attached to the input.
-Model: claude-haiku-5-5 (Haiku 5.5), run in a fresh subagent context. Not vendor-independent.
+- A patient with a new or urgent symptom books a routine follow-up in the portal and is seen later than needed (delayed care). This exists today by phone and is not shown to be worse. Owner: CMIO. Condition: the booking flow tells patients to call or use a same-day route for new symptoms, and the visit-type descriptions say what each type is for.
+- A patient books the wrong visit length or type (for example an annual that needs a longer slot), so the visit runs short or the clinician is rushed. Implementation detail under the provider template control. Owner: CMIO, with CNO for rooming and the clinic check-in.
+- Patient cannot reach a person when the portal fails or the booking is unclear, so the appointment is missed. Phone stays available per the framing's scope only by inference; the framing does not say so. Owner: COO, with the patient voice. Condition: a written statement that phone scheduling continues and a visible "talk to a person" route in the booking flow.
+- Booking confirmation or cancellation fails, so the patient believes they have a slot they do not. Owner: CIO (confirmation path) and COO (patient-facing wording). Condition: a tested confirmation and cancel path before the first clinic opens.
+- Per-clinic switch-off does not work, so a faulty flow cannot be stopped quickly. This is a control gap, not an active failure path, and the switch-off is asserted without evidence. Owner: CIO. Condition: a tested per-clinic disable before go-live, as the CIO, CISO and clinician memos already require.
+- Open slots are released too few or too many, so patients cannot book or clinic rooms overload. Capacity and access, not patient harm in itself. Owner: COO.
+- Identity or access exposure on the portal (wrong-patient view of appointment type). Real, but controls already exist per the CISO memo and are not shown to be weaker than phone. Owner: CISO.
+
+What would clear it (for the seats and CEO, as conditions; not needed to clear a veto that does not exist): a named owner for booking quality and a rollback trigger, a new-symptom routing message at booking, and a tested per-clinic switch-off.
