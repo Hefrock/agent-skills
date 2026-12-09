@@ -1,0 +1,10 @@
+Isolation check: no extra material in my input beyond the neutral framing, institution profile and my seat file. Nothing to exclude.
+
+Seat: CNO
+Response: stand aside
+Top concerns:
+1. The proposal does not say whether any nurse or bedside staff touch this ledger. It covers medical staff licenses, board certifications and privilege grants, and names no nursing users, units or shifts. If scope grows to nurse or allied-health licensure, or to bedside staff checking a provider's privileges, there is no nursing design input or unit-level plan — tied to: adoption by nurses and bedside staff — evidence: assumption (the framing gives no nursing involvement either way)
+2. The institution runs about 12% open nursing vacancies. Any new work for nurse managers or unit staff (training, data entry, parallel running with the current software through 2029) would land on a stretched workforce, and no one is named to absorb it — tied to: staffing and workload — evidence: institution profile (vacancy rate); the proposal states no nursing workload at all
+Evidence that would change my mind: A written statement that nursing and bedside workflows are out of scope, which would move me from stand aside to support or no concern. If scope does reach nurses, I would need named bedside nurse roles in design, a time study showing net workload flat or falling, a training staffing plan, and a unit-level problem reporting route that someone acts on.
+Question I would ask in the room: Who on the unit carries this, and what do they stop doing to make room for it, or is the answer that no unit staff are affected?
+Out of scope for me here: Whether to build at all, the $900k cost, 2 FTE running cost, overlap with software licensed to 2029, and the ROI of "innovation leader" positioning (CFO). Technical fit, blockchain suitability, integration and long-term maintainability (CIO). Whether state boards, payers or accreditors would accept the record, and accreditation compliance (legal/compliance seat). Medical staff credentialing and privileging workflow itself (CMIO, and the medical staff office; not nursing).

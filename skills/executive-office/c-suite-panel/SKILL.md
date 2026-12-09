@@ -52,7 +52,7 @@ Before starting, tell the user the seat count, whether research is on, and a rou
 1. **Intake.** Collect: the decision asked, options, scope, timing, known evidence, the institution profile (non-confidential only), and wanted outputs. Search the register for related past decisions (same problem, same vendor, same unit, same outcome measure; a plain text search is enough) and attach any hits with their decision and date. Check the data boundary; refuse if it fails.
 2. **Neutral framing.** `panel-chair`, task `frame`. All later steps see only this framing, never the user's wording.
 3. **Seating.** Evaluate `references/venues/executive-committee.md` triggers against the framing. List every seat with its reason. The user may add seats; **refuse to remove a triggered seat**, quoting the trigger (the user may change the proposal instead, then re-seat).
-4. **Isolated memos.** One `panel-seat` call per seat (voting and voices), task `memo`, in parallel.
+4. **Isolated memos.** One `panel-seat` call per seat (voting and voices), task `memo`, in parallel. **The CEO seat writes a memo too**, like any voting seat; deciding is the separate step 8.
 5. **Premortem (the one controlled break).** `panel-chair` task `summarize` turns the voting memos into anonymized one-liners; then each voting seat, task `premortem`, gets its own memo plus those one-liners.
 6. **Patient-safety check.** `panel-safety-check` with the framing and all memos. Nothing else.
 7. **Gates.** From the memos, list every CISO or legal/compliance objection rated severe, with its named gate.
@@ -63,7 +63,7 @@ Before starting, tell the user the seat count, whether research is on, and a rou
 
 **Stop signals:** one premortem round, one pivot round, one accuracy return. No loop runs twice.
 
-**Working session:** steps 1 to 4 and 6 to 11 with 2 to 4 seats; no premortem; research off unless toggled. If more than 4 voting seats trigger, say so and recommend a full board. **Quick check:** one `panel-seat` memo for the named seat after the data-boundary check, plus one line saying whether to escalate and to which depth.
+**Working session:** steps 1 to 4 and 6 to 11, no premortem, research off unless toggled. Seat the CEO plus the 2 to 4 voting seats most directly implicated among those triggered; a triggered CISO or legal/compliance seat is always among them (a gate cannot be left out). List the other triggered seats as "triggered, not seated at this depth" in the record, and recommend a full board if any of them looks decisive. The user may add seats but may not remove one you chose. **Quick check:** one `panel-seat` memo for the named seat after the data-boundary check, plus one line saying whether to escalate and to which depth.
 
 All rules on who may decide, gates, the veto, pivots and overrides: `references/decision-rules.md`. The orchestrator applies them; it never decides itself.
 

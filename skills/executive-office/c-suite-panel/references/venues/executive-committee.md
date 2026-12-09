@@ -48,7 +48,7 @@ The orchestrator reads the neutral framing and seats every optional role whose t
 | Depth | Who sits |
 |---|---|
 | Quick check | The one seat the user names. No chair, no CEO decision. |
-| Working session | 2 to 4 seats chosen by trigger (the most directly implicated core seats first), plus the CEO. Non-voting voices are seated if triggered and do not count toward the 4. |
+| Working session | The CEO plus the 2 to 4 voting seats most directly implicated among those triggered; a triggered CISO or legal/compliance seat is always included. Other triggered seats are listed as "triggered, not seated at this depth". Non-voting voices are seated if triggered and do not count toward the 4. |
 | Full board | All five core seats, every triggered optional seat, every triggered voice. |
 
-At working-session depth, if more than 4 voting seats are triggered, say so and recommend a full board rather than silently dropping any.
+At working-session depth, never drop a triggered seat silently: list it as not seated at this depth, and recommend a full board if it looks decisive. The no-removal rule applies to the seats the orchestrator chose.
