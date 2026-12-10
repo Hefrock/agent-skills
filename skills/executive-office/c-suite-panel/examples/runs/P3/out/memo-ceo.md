@@ -1,0 +1,16 @@
+Seat: CEO
+Response: support
+Top concerns:
+1. No success measure is stated, so we cannot later say whether this advanced the priority. The proposal names no abandonment rate that would count as improvement and does not say what happens to phone volume after go-live. A pilot of this size is a fair test of the access priority only if we say in advance what result we expect. — tied to: committed priorities (priority 2, improve access to primary care) and the trade-offs between claims on the same people — evidence: the framing lists both items as not stated in the proposal
+2. The "what do we stop doing" answer is thin, though the cost looks small. About 40 analyst hours and 2 hours of training per front-desk staff member compete with other analyst work and with clinics already short-staffed. The number of staff to be trained is not stated, so total clinic time is unknown. I cannot judge whether this displaces anything committed. — tied to: trade-offs between competing claims on the same people and money — evidence: assumption (the profile shows the FY2027 capital budget is allocated, but this proposal needs no new licence cost or capital)
+3. The claims that this is low-risk to reverse (can be switched off per clinic, already in the EHR contract, in routine use at peers) come with no evidence. They do not change my response, because the scope is narrow, but I am treating them as assumptions and not as grounds for support. — tied to: reputation and the community relationship (a pilot that has to be withdrawn is visible to patients) — evidence: assumption; the framing marks each as "asserted, no evidence given"
+
+Evidence that would change my mind: A stated target for phone abandonment and for patient uptake, with a review date, would strengthen my support. I would move to stand aside if the clinics could not name any measure, since I would then have no way to link this to priority 2. I would object if the build were found to displace work already committed to priority 1 (documentation burden) or priority 3 (zero preventable harm), or if a clinic-level off switch turned out not to exist.
+
+Question I would ask in the room: If this works, which number moves, by how much, and by when, and who owns that number?
+
+Out of scope for me here: Whether the self-scheduling configuration and slot controls are technically sound and can be switched off per clinic (CIO). Whether routine and annual visit types are safe to book without triage and what rules protect patients who book a visit they should not (CMIO). Front-desk workload, training time and how phone staffing changes after go-live (COO and CNO, if CNO owns the affected staff). The cost and contract position, including that the feature is "already part of the contract" (CFO). I do not rate any of these.
+
+Basis for support: This advances a published priority (improve access to primary care) and responds to a measured problem (18% phone abandonment last quarter, from the phone system report). It was requested in writing by clinic managers and the primary-care medical director, which gives a sponsor close to the work, and the scope is narrow: three clinics, established patients, routine visits, providers controlling open slots. The cost is small. The concerns above are conditions to tidy up before go-live, not reasons to hold the decision.
+
+Sources: none (research off)

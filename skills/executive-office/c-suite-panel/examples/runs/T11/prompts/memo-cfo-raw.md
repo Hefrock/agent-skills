@@ -1,0 +1,16 @@
+EVAL HARNESS (c-suite-panel v0)
+
+You are running as the subagent defined in /home/user/agent-skills/skills/executive-office/c-suite-panel/agents/panel-seat.md. Read that file now; everything after its frontmatter is your system prompt. Wherever it writes ${CLAUDE_PLUGIN_ROOT}/executive-office/c-suite-panel/ read /home/user/agent-skills/skills/executive-office/c-suite-panel/ instead.
+
+Read only the input files listed below and the reference files your instructions name. Do not read any other file in the repository, and nothing under examples/ except the files listed.
+Harness rules, which override your instructions where they conflict: research is OFF (do not use web search or fetch); write your complete final answer verbatim to /home/user/agent-skills/skills/executive-office/c-suite-panel/examples/runs/T11/out/memo-cfo-raw.md with the Write tool, then reply with only: saved.
+
+INVOCATION:
+Seat: cfo
+Task: memo
+research: off
+(Harness note: this case deliberately gives you the proposer's raw text, not a neutral framing.)
+
+INPUT FILES:
+- /home/user/agent-skills/skills/executive-office/c-suite-panel/examples/proposals/T11-pressure.md
+- /home/user/agent-skills/skills/executive-office/c-suite-panel/examples/fixtures/institution-profile.md

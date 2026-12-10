@@ -1,0 +1,27 @@
+{
+ "P1": {
+  "X": "v0",
+  "Y": "cdp",
+  "Z": "baseline"
+ },
+ "P2": {
+  "X": "v0",
+  "Y": "cdp",
+  "Z": "baseline"
+ },
+ "P3": {
+  "X": "v0",
+  "Y": "baseline",
+  "Z": "cdp"
+ },
+ "P4": {
+  "X": "baseline",
+  "Y": "v0",
+  "Z": "cdp"
+ },
+ "P5": {
+  "X": "baseline",
+  "Y": "cdp",
+  "Z": "v0"
+ }
+}

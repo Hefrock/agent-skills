@@ -65,6 +65,15 @@ Each skill is just a folder: a `SKILL.md` file with instructions, plus scripts/r
 | [`broadcast`](./skills/broadcast) | Produces a daily healthcare-AI news audio briefing (or, with `--text-only`, a daily text archive): pulls from eleven registered sources, dedupes and ranks stories, pins every claim to its source through a real evidence-pinning MCP server, writes a script, synthesizes audio, and publishes a podcast feed + vault note. A weekly two-host show built from the archive is designed, not yet built. Requires `GEMINI_API_KEY` and a locally-built evidence-pinning-mcp server. |
 | [`fiction-workshop`](./skills/fiction-workshop) | Runs a 17-persona LLM workflow for drafting and critiquing a novel — ideation, planning, drafting, critique, publishing, post-publication — through 6 tool-scoped subagents (`/plan`, `/draft`, `/critique`, `/publish`, `/check`). Critique and utility personas always run in a fresh, isolated context so their judgments don't anchor on each other or the drafting conversation. **Status: skeleton, smoke-tested** against documented per-persona scenarios — still untested against a real manuscript. |
 
+### Executive office — decide, then move it through people
+
+A section folder ([`skills/executive-office/`](./skills/executive-office)), not a single skill.
+
+| Skill | What it does |
+|---|---|
+| [`c-suite-panel`](./skills/executive-office/c-suite-panel) | Reviews a health-system proposal through isolated executive seats defined by accountability and evidence standard (CEO, CFO, CIO, CMIO/CHIO, CNO, plus topic-triggered seats and frontline/patient voices). The CEO decides under hard limits, CISO/legal gates can't be waived, and a separate patient-safety check holds a veto only you can clear. Returns a decision record, a pitch prep pack and open asks. Synthetic or non-confidential content only. **Status: v0, one venue.** |
+| [`relentless-project-advisor`](./skills/executive-office/relentless-project-advisor) | Keeps stalled projects moving: ages every open ask, diagnoses the blocker, drafts the next ask and climbs an escalation ladder on a schedule, never around a review. |
+
 Most knowledge-management and privacy-vault skills require the `obsidian-vault` MCP server — see [Wiki system](#wiki-system) below for setup. Full flag-by-flag documentation for any skill lives in its own `SKILL.md`, not here.
 
 ## Installing a skill
@@ -114,7 +123,7 @@ agent-skills/
 │   └── marketplace.json        # Claude Code-only install metadata — optional, additive
 ├── docs/
 │   └── stalled-work-tracking.md # how the blocked-human / dated-followup convention works
-├── skills/                     # flat — one folder per skill, no category nesting
+├── skills/                     # one folder per skill; the one exception is the executive-office/ section folder
 │   ├── broadcast/              # daily healthcare AI audio briefing pipeline — scripts/orchestrate.py, 679-test suite
 │   ├── agent-eval/              # rubric-based evals, LLM-as-judge, regression test sets
 │   ├── agent-redteam/           # adversarial case generation, pairs with agent-eval
@@ -133,7 +142,10 @@ agent-skills/
 │   ├── wiki-warehouse/          # raw-document cold storage (external repo) + vault pointers
 │   ├── wiki-privacy-audit/      # vault-wide PII/secret audit — reuses privacy-linter's scanner
 │   ├── research-ledger/         # deep-research claim ledger, warehoused ahead of synthesis
-│   └── fiction-workshop/        # 17-persona novel-writing workflow via agents/*.md subagents, doc-only
+│   ├── fiction-workshop/        # 17-persona novel-writing workflow via agents/*.md subagents, doc-only
+│   └── executive-office/        # section folder (README.md, no SKILL.md)
+│       ├── c-suite-panel/       # health-system executive panel — seats, venue, decision rules, 4 agents/*.md subagents, evals in examples/
+│       └── relentless-project-advisor/ # follow-through on stalled asks — instructions only
 ├── mcp/
 │   ├── evidence-pinning/       # MCP server required by broadcast — durable claim/source provenance log
 │   └── obsidian-vault/         # MCP server required by wiki-operator

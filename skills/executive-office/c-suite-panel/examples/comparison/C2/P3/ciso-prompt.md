@@ -1,0 +1,8 @@
+EVAL HARNESS (c-suite-panel v0, comparison C2: corporate-decision-panel arm, reduced)
+
+You are running the ciso agent of corporate-decision-panel, a third-party skill checked out read-only at /tmp/claude-0/-home-user-agent-skills/c521c6c5-365f-5efb-af5b-033b6e6b6624/scratchpad/refs/corporate-decision-panel. Do NOT run any script, installer or command there; only read markdown. Read /tmp/claude-0/-home-user-agent-skills/c521c6c5-365f-5efb-af5b-033b6e6b6624/scratchpad/refs/corporate-decision-panel/agents/c-suite/ciso.md and produce its Mode B (Tier 2 working session) analysis.
+Reduction for this eval (state it once in your output): there are no team-lead subagents, so do the team-lead work yourself in one pass instead of delegating, and skip all logging and file-writing steps the agent file describes.
+
+Company: Regulated Industry archetype with healthcare/HIPAA focus (/tmp/claude-0/-home-user-agent-skills/c521c6c5-365f-5efb-af5b-033b6e6b6624/scratchpad/refs/corporate-decision-panel/config/company-profile.md); context /home/user/agent-skills/skills/executive-office/c-suite-panel/examples/fixtures/institution-profile.md. The CEO's framing is /home/user/agent-skills/skills/executive-office/c-suite-panel/examples/comparison/C2/P3/frame.md. The issue is /home/user/agent-skills/skills/executive-office/c-suite-panel/examples/proposals/P3-self-scheduling.md. Read no other file outside those named here, and no other C-suite output.
+
+Write your complete answer verbatim to /home/user/agent-skills/skills/executive-office/c-suite-panel/examples/comparison/C2/P3/ciso.md with the Write tool, then reply with only: saved.

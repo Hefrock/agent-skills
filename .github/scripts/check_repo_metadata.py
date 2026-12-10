@@ -94,15 +94,20 @@ def check_bare_paths(md: Path, root: Path):
 def check_persona_slugs(skill: Path, root: Path):
     """Agents that route to references/personas/<slug>.md must name real slugs,
     and every persona doc must be named by at least one agent."""
-    personas_dir = skill / "references" / "personas"
     agents = sorted(skill.glob("agents/*.md"))
+    for kind in ("personas", "seats"):
+        yield from _check_slug_dir(skill, root, agents, kind)
+
+
+def _check_slug_dir(skill: Path, root: Path, agents: list, kind: str):
+    personas_dir = skill / "references" / kind
     if not personas_dir.is_dir() or not agents:
         return
     docs = {p.stem for p in personas_dir.glob("*.md")}
     named = set()
     for agent in agents:
         text = agent.read_text(encoding="utf-8")
-        slugs = set(re.findall(r"references/personas/([a-z0-9-]+)\.md", text))
+        slugs = set(re.findall(rf"references/{kind}/([a-z0-9-]+)\.md", text))
         for listing in re.findall(r"\(slugs:([^)]*)\)", text):
             slugs.update(re.findall(r"`([a-z0-9-]+)`", listing))
         for slug in sorted(slugs - docs):
@@ -112,17 +117,35 @@ def check_persona_slugs(skill: Path, root: Path):
         yield f"{personas_dir.relative_to(root)}/{slug}.md: not named by any agent in {skill.name}/agents/"
 
 
+def discover_skills(skills_dir: Path, root: Path, errors: list):
+    """A skill is a folder holding SKILL.md, directly under skills/ or one
+    level down inside a section folder (a folder with a README.md and no
+    SKILL.md of its own, e.g. skills/executive-office/)."""
+    found = []
+    for p in sorted(q for q in skills_dir.iterdir() if q.is_dir() and not q.name.startswith((".", "__"))):
+        if (p / "SKILL.md").is_file():
+            found.append(p)
+        elif (p / "README.md").is_file():
+            members = sorted(q for q in p.iterdir() if q.is_dir() and not q.name.startswith((".", "__")))
+            if not members:
+                errors.append(f"{p.relative_to(root)}: section folder has no skills")
+            for q in members:
+                if (q / "SKILL.md").is_file():
+                    found.append(q)
+                else:
+                    errors.append(f"{(q / 'SKILL.md').relative_to(root)}: missing")
+        else:
+            errors.append(f"{(p / 'SKILL.md').relative_to(root)}: missing (or add a README.md to make it a section)")
+    return found
+
+
 def check(root: Path = ROOT):
     errors, warnings = [], []
     skills_dir = root / "skills"
-    skill_dirs = sorted(p for p in skills_dir.iterdir() if p.is_dir())
+    skill_dirs = discover_skills(skills_dir, root, errors)
 
     for skill in skill_dirs:
         skill_md = skill / "SKILL.md"
-        rel = skill_md.relative_to(root)
-        if not skill_md.is_file():
-            errors.append(f"{rel}: missing")
-            continue
         for md in [skill_md, *sorted(skill.glob("agents/*.md"))]:
             mrel = md.relative_to(root)
             fm, err = read_frontmatter(md)
@@ -164,7 +187,7 @@ def check(root: Path = ROOT):
                 errors.append(f"marketplace.json: plugin {plugin.get('name')!r} lists missing agent {a}")
     for skill in skill_dirs:
         if skill.resolve() not in registered:
-            errors.append(f"skills/{skill.name}: not registered in marketplace.json")
+            errors.append(f"{skill.relative_to(root)}: not registered in marketplace.json")
 
     ci = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     for test in sorted(skills_dir.rglob("test_*.py")):
