@@ -43,7 +43,7 @@
 
 ## 9. Expiry and reversal triggers
 - **Re-examine by:** YYYY-MM-DD
-- **Reopen if:** <new facts that would change the decision>
+- **Reopen if:** <new facts that would change the decision, including any stated fact the decision rests on proving false>
 
 ## 10. Authorization boundary
 This decision **does** authorize: <e.g. preparing a pitch, drafting a governance request, building with synthetic data>.

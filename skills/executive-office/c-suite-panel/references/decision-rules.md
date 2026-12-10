@@ -6,7 +6,7 @@ Who may do what in a run, and the limits that hold no matter how the run goes. T
 
 | Role | Can | Cannot |
 |---|---|---|
-| CEO (decider) | Decide **go**, **conditional go** (only for a condition without which the answer would be no-go, or a gate; ordinary implementation steps are notes, not conditions) or **no-go**. Accept a named risk on the organization's behalf. Accept or reject a pivot. | Decide without a written answer to each voting seat's strongest objection. Waive or soften a gate. Clear a patient-safety veto. |
+| CEO (decider) | Decide **go**, **conditional go** (only for a condition without which the answer would be no-go and that adds to or changes the proposal, or a gate; ordinary implementation steps and checks of the proposal's own stated facts are notes, not conditions) or **no-go**. Accept a named risk on the organization's behalf. Accept or reject a pivot. | Decide without a written answer to each voting seat's strongest objection. Waive or soften a gate. Clear a patient-safety veto. |
 | Voting seats | Respond **support**, **stand aside** or **object**. Propose one pivot each after a no-go. | Decide. |
 | Non-voting voices (frontline clinician, patient voice) | Raise concerns, which go into the record and the pitch pack. | Respond support / stand aside / object; count toward anything. |
 | Chair (neutral) | Run the process. Write the neutral framing, the anonymized premortem summaries and the synthesis. Check that the CEO decision represents each seat accurately. | Take a position, advocate, shorten or soften dissent. |
