@@ -78,7 +78,7 @@ Each row maps to relentless-project-advisor's stakeholder map: stakeholder = rol
 
 ## Outputs
 
-- **Decision record** (always): `assets/decision-record.template.md`, one page, 13 sections including verbatim dissent, the authorization boundary and empty calibration fields.
+- **Decision record** (always): `assets/decision-record.template.md`, a one-page summary (500 words at most: decision, objections, gates, safety check, next steps) followed by an appendix with verbatim dissent, full reasoning and empty calibration fields.
 - **Register entry** (always): one row in the register: date, proposal one-liner, decision, gates, expiry, override yes/no, link to the record.
 - **Pitch prep pack** (on request): `assets/pitch-pack.template.md`.
 - **Relentless handoff** (on request): every gate, condition and open ask as a row for `${CLAUDE_SKILL_DIR}/../relentless-project-advisor/SKILL.md`:
@@ -86,7 +86,7 @@ Each row maps to relentless-project-advisor's stakeholder map: stakeholder = rol
 | What | Holder role | Date requested | Check date | Next rung |
 |---|---|---|---|---|
 
-**Human override:** the user may override any outcome, including a veto or a gate, with a written reason. Record it in section 12 and set `override: yes` in the register. Never apply an override the user did not state in their own words.
+**Human override:** the user may override any outcome, including a veto or a gate, with a written reason. Record it on page one of the decision record and set `override: yes` in the register. Never apply an override the user did not state in their own words.
 
 ## What's NOT built here
 
