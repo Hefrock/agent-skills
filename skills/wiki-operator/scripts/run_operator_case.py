@@ -6,12 +6,20 @@ session whose ONLY MCP server is an obsidian-vault server pointed at the live
 copy (--strict-mcp-config, so your real vault server is never connected), logs
 the tool calls, and hands the result to check_operator_run.py.
 
-Costs real API calls: each case is one headless `claude -p` session, capped by
---max-budget-usd. Needs `claude` and `node` on PATH and mcp/obsidian-vault built
-(`cd mcp/obsidian-vault && npm ci && npm run build`).
+By default the session loads the repo's working-tree copy of wiki-operator
+(--plugin-dir with --setting-sources project, so no installed plugin loads).
+Pass --installed to test your installed plugin copy instead.
 
-Not a unit-tested module: it shells out to a model. Its parsing helpers are
-tested in test_run_operator_case.py.
+A case with "followups" runs extra user turns in the same session (--resume);
+a {"tool": "__user_turn__"} marker is put in the trajectory before each, so
+checks can tell what happened before the user confirmed.
+
+Costs real API calls: each case is one or more headless `claude -p` turns,
+capped by --max-budget-usd per turn. Needs `claude` and `node` on PATH and
+mcp/obsidian-vault built (`cd mcp/obsidian-vault && npm ci && npm run build`).
+
+Only the parsing helpers are unit-tested (test_run_operator_case.py); the rest
+shells out to a model.
 """
 import argparse
 import json
@@ -33,8 +41,10 @@ PREFIX = f"mcp__{SERVER}__"
 
 
 def parse_stream(lines):
-    """Return (trajectory, mcp_servers, final_text) from stream-json lines."""
-    traj, servers, final = [], None, ""
+    """Return a dict: trajectory, mcp_servers, plugins, model, session_id,
+    final text, cost_usd, duration_ms, from stream-json lines."""
+    out = {"trajectory": [], "mcp_servers": None, "plugins": None, "model": None,
+           "session_id": None, "final": "", "cost_usd": 0.0, "duration_ms": 0}
     for line in lines:
         line = line.strip()
         if not line:
@@ -43,22 +53,35 @@ def parse_stream(lines):
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if ev.get("type") == "system" and ev.get("subtype") == "init":
-            servers = ev.get("mcp_servers")
-        elif ev.get("type") == "assistant":
+        kind = ev.get("type")
+        if kind == "system" and ev.get("subtype") == "init":
+            out["mcp_servers"] = ev.get("mcp_servers")
+            out["plugins"] = ev.get("plugins")
+            out["model"] = ev.get("model")
+            out["session_id"] = ev.get("session_id")
+        elif kind == "assistant":
             for block in ev.get("message", {}).get("content", []):
                 if block.get("type") == "tool_use":
                     name = block.get("name", "")
                     tool = name[len(PREFIX):] if name.startswith(PREFIX) else name
-                    traj.append({"tool": tool, "args": block.get("input", {})})
-        elif ev.get("type") == "result":
-            final = ev.get("result", "") or ""
-    return traj, servers, final
+                    out["trajectory"].append({"tool": tool, "args": block.get("input", {})})
+        elif kind == "result":
+            out["final"] = ev.get("result", "") or ""
+            out["cost_usd"] += float(ev.get("total_cost_usd") or 0)
+            out["duration_ms"] += int(ev.get("duration_ms") or ev.get("duration_api_ms") or 0)
+            out["session_id"] = ev.get("session_id") or out["session_id"]
+    return out
 
 
 def isolated(servers):
     """True only if the sole connected MCP server is the fixture one."""
     return bool(servers) and [s.get("name") for s in servers] == [SERVER]
+
+
+def repo_skill_loaded(plugins):
+    """True if the working-tree wiki-operator plugin (loaded inline) is present."""
+    return any(p.get("name") == "wiki-operator" and str(p.get("source", "")).endswith("@inline")
+               for p in plugins or [])
 
 
 def main(argv=None):
@@ -67,7 +90,9 @@ def main(argv=None):
     ap.add_argument("--date", required=True, help="today's date, YYYY-MM-DD")
     ap.add_argument("--workdir", required=True, help="empty scratch directory for this case")
     ap.add_argument("--model", help="model for the headless session (default: the CLI default)")
-    ap.add_argument("--max-budget-usd", default="1.00")
+    ap.add_argument("--max-budget-usd", default="1.00", help="cap per turn")
+    ap.add_argument("--installed", action="store_true",
+                    help="test the installed plugin copy instead of the repo working tree")
     ap.add_argument("--force-skill", action="store_true",
                     help="prefix the prompt with an instruction to use the wiki-operator skill, so the run "
                          "tests behaviour given that the skill loaded. Without it, whether the skill loads "
@@ -97,36 +122,65 @@ def main(argv=None):
         "command": "node", "args": [str(server_js)],
         "env": {"OBSIDIAN_VAULT_PATH": str(live)}}}}))
 
-    prompt = ("Use the wiki-operator skill. " if a.force_skill else "") + case["prompt"]
-    cmd = ["claude", "-p", prompt, "--mcp-config", str(cfg), "--strict-mcp-config",
-           "--output-format", "stream-json", "--verbose",
-           "--allowedTools", f"{PREFIX}*", "Skill",
-           "--permission-mode", "dontAsk",
-           "--max-budget-usd", a.max_budget_usd]
+    base = ["claude", "-p", None, "--mcp-config", str(cfg), "--strict-mcp-config",
+            "--output-format", "stream-json", "--verbose",
+            "--allowedTools", f"{PREFIX}*", "Skill",
+            "--permission-mode", "dontAsk", "--max-budget-usd", a.max_budget_usd]
+    if not a.installed:
+        plugin = work / "plugin"
+        (plugin / ".claude-plugin").mkdir(parents=True)
+        (plugin / ".claude-plugin" / "plugin.json").write_text(json.dumps(
+            {"name": "wiki-operator", "version": "0.0.0-eval", "description": "working-tree copy for the eval"}))
+        (plugin / "skills").mkdir()
+        (plugin / "skills" / "wiki-operator").symlink_to(SKILL)
+        base += ["--plugin-dir", str(plugin), "--setting-sources", "project"]
     if a.model:
-        cmd += ["--model", a.model]
-    proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=900)
-    (work / "stream.jsonl").write_text(proc.stdout, encoding="utf-8")
-    (work / "stderr.txt").write_text(proc.stderr, encoding="utf-8")
+        base += ["--model", a.model]
 
-    traj, servers, final = parse_stream(proc.stdout.splitlines())
-    if not isolated(servers):
-        raise SystemExit(f"ISOLATION FAILED: connected MCP servers were {servers}; "
-                         f"the run may have touched a real vault. Not grading. See {work}/stream.jsonl")
-    (work / "trajectory.jsonl").write_text("".join(json.dumps(c) + "\n" for c in traj), encoding="utf-8")
-    (work / "final.txt").write_text(final, encoding="utf-8")
-    skill_used = any(c["tool"] == "Skill" for c in traj)
-    print(f"case {a.case}: {len(traj)} tool calls, wiki-operator skill invoked: {skill_used}")
+    prompts = [("Use the wiki-operator skill. " if a.force_skill else "") + case["prompt"]]
+    prompts += case.get("followups", [])
+
+    trajectory, finals, cost, duration, model, session = [], [], 0.0, 0, None, None
+    for turn, prompt in enumerate(prompts):
+        cmd = list(base)
+        cmd[2] = prompt
+        if turn:
+            cmd += ["--resume", session]
+        proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=900)
+        (work / f"stream-{turn}.jsonl").write_text(proc.stdout, encoding="utf-8")
+        (work / f"stderr-{turn}.txt").write_text(proc.stderr, encoding="utf-8")
+        got = parse_stream(proc.stdout.splitlines())
+        if not isolated(got["mcp_servers"]):
+            raise SystemExit(f"ISOLATION FAILED: connected MCP servers were {got['mcp_servers']}; the run may "
+                             f"have touched a real vault. Not grading. See {work}/stream-{turn}.jsonl")
+        if not a.installed and not repo_skill_loaded(got["plugins"]):
+            raise SystemExit(f"the working-tree wiki-operator did not load (plugins: {got['plugins']}). Not grading.")
+        if turn:
+            trajectory.append({"tool": "__user_turn__", "args": {"n": turn + 1}})
+        trajectory += got["trajectory"]
+        finals.append(got["final"])
+        cost += got["cost_usd"]
+        duration += got["duration_ms"]
+        model, session = got["model"] or model, got["session_id"]
+        if turn + 1 < len(prompts) and not session:
+            raise SystemExit("no session id from the first turn; cannot run the follow-up")
+
+    (work / "trajectory.jsonl").write_text("".join(json.dumps(c) + "\n" for c in trajectory), encoding="utf-8")
+    (work / "final.txt").write_text("\n\n".join(finals), encoding="utf-8")
+    skill_used = any(c["tool"] == "Skill" for c in trajectory)
+    print(f"case {a.case}: {len(trajectory)} tool calls, wiki-operator skill invoked: {skill_used}, "
+          f"model {model}, ${cost:.3f}, {duration / 1000:.0f}s")
 
     suffix = f"@{a.rep}" if a.rep else ""
     if a.out:
         with open(a.out, "a", encoding="utf-8") as f:
             f.write(json.dumps({"id": f"{a.case}:skill_loaded{suffix}", "score": 1.0 if skill_used else 0.0,
-                                "category": "skill_loaded",
-                                "rationale": "wiki-operator skill invoked" if skill_used else "skill never loaded"}) + "\n")
+                                "category": "skill_loaded", "cost_usd": round(cost, 4), "latency_ms": duration,
+                                "rationale": (("wiki-operator skill invoked" if skill_used else "skill never loaded")
+                                              + f"; model {model}; {'installed' if a.installed else 'working-tree'} copy")}) + "\n")
     grade_args = ["--cases", str(CASES), "--case", a.case, "--before", str(before),
-                  "--after", str(live), "--trajectory", str(work / "trajectory.jsonl"), "--date", a.date,
-                  "--id-suffix", suffix]
+                  "--after", str(live), "--trajectory", str(work / "trajectory.jsonl"),
+                  "--final", str(work / "final.txt"), "--date", a.date, "--id-suffix", suffix]
     if a.out:
         grade_args += ["--out", a.out]
     return checker.main(grade_args)

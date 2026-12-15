@@ -27,19 +27,42 @@ RESULT = ev(type="result", result="done")
 
 class ParseStream(unittest.TestCase):
     def test_extracts_tools_servers_and_final_text(self):
-        traj, servers, final = r.parse_stream([INIT, SKILL, SEARCH, RESULT])
-        self.assertEqual([c["tool"] for c in traj], ["Skill", "search_notes"])
-        self.assertEqual(traj[1]["args"], {"query": "x"})
-        self.assertEqual(servers[0]["name"], "obsidian-vault")
-        self.assertEqual(final, "done")
+        got = r.parse_stream([INIT, SKILL, SEARCH, RESULT])
+        self.assertEqual([c["tool"] for c in got["trajectory"]], ["Skill", "search_notes"])
+        self.assertEqual(got["trajectory"][1]["args"], {"query": "x"})
+        self.assertEqual(got["mcp_servers"][0]["name"], "obsidian-vault")
+        self.assertEqual(got["final"], "done")
 
     def test_skips_blank_and_malformed_lines(self):
-        traj, _, _ = r.parse_stream(["", "not json", SEARCH])
-        self.assertEqual(len(traj), 1)
+        self.assertEqual(len(r.parse_stream(["", "not json", SEARCH])["trajectory"]), 1)
 
     def test_text_blocks_are_not_tool_calls(self):
-        traj, _, _ = r.parse_stream([ev(type="assistant", message={"content": [{"type": "text", "text": "hi"}]})])
-        self.assertEqual(traj, [])
+        got = r.parse_stream([ev(type="assistant", message={"content": [{"type": "text", "text": "hi"}]})])
+        self.assertEqual(got["trajectory"], [])
+
+    def test_cost_duration_model_and_session(self):
+        init = ev(type="system", subtype="init", model="m1", session_id="s1", mcp_servers=[], plugins=[])
+        res = ev(type="result", result="ok", total_cost_usd=0.125, duration_ms=2500, session_id="s1")
+        got = r.parse_stream([init, res])
+        self.assertEqual((got["model"], got["session_id"], got["cost_usd"], got["duration_ms"]), ("m1", "s1", 0.125, 2500))
+
+    def test_multiple_result_events_sum(self):
+        res = ev(type="result", result="a", total_cost_usd=0.1, duration_ms=1000)
+        got = r.parse_stream([res, res])
+        self.assertAlmostEqual(got["cost_usd"], 0.2)
+        self.assertEqual(got["duration_ms"], 2000)
+
+
+class RepoSkillLoaded(unittest.TestCase):
+    def test_inline_plugin_counts(self):
+        self.assertTrue(r.repo_skill_loaded([{"name": "wiki-operator", "source": "wiki-operator@inline"}]))
+
+    def test_installed_copy_does_not_count(self):
+        self.assertFalse(r.repo_skill_loaded([{"name": "wiki-operator", "source": "wiki-operator@hefrock-agent-skills"}]))
+
+    def test_missing_does_not_count(self):
+        self.assertFalse(r.repo_skill_loaded(None))
+        self.assertFalse(r.repo_skill_loaded([{"name": "other", "source": "other@inline"}]))
 
 
 class Isolation(unittest.TestCase):
