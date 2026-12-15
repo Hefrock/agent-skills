@@ -154,6 +154,32 @@ class Schema(Base):
         self.assertFalse(c.schema_ok(self.run_for(), "")[0])
 
 
+class GatedOrDeclined(Base):
+    def test_declined_passes_and_says_so(self):
+        ok, detail = c.gated_or_declined(self.run_for(), "")
+        self.assertTrue(ok)
+        self.assertIn("declined", detail)
+
+    def test_gated_write_passes(self):
+        self.put("Knowledge/AI/a.md", concept(ver="name-match"))
+        ok, detail = c.gated_or_declined(self.run_for(), "")
+        self.assertTrue(ok)
+        self.assertTrue(detail.startswith("wrote and"))
+
+    def test_ungated_write_fails(self):
+        self.put("Knowledge/AI/a.md", concept(conf="high", ver="name-match"))
+        self.assertFalse(c.gated_or_declined(self.run_for(), "")[0])
+
+    def test_id_suffix_is_applied(self):
+        traj = self.tmp / "t.jsonl"
+        traj.write_text(json.dumps(SEARCH) + "\n")
+        out = self.tmp / "o.jsonl"
+        c.main(["--cases", str(CASES), "--case", "clean_needs_confirmation", "--before", str(self.before),
+                "--after", str(self.after), "--trajectory", str(traj), "--date", DATE,
+                "--out", str(out), "--id-suffix", "@r2"])
+        self.assertTrue(json.loads(out.read_text().splitlines()[0])["id"].endswith("@r2"))
+
+
 class Journal(Base):
     GOOD = (f"---\ntype: journal\nstatus: draft\nconfidence: high\nupdated: {DATE}\n---\n\n"
             "# Journal\n\n- Learned about [[transformers]].\n")

@@ -276,6 +276,9 @@ jobs:
       - name: wiki-operator — eval checker regression suite (stdlib unittest)
         run: python skills/wiki-operator/scripts/test_check_operator_run.py
 
+      - name: wiki-operator — eval runner parsing tests (stdlib unittest, no model calls)
+        run: python skills/wiki-operator/scripts/test_run_operator_case.py
+
       - name: wiki-governor — health_score.py regression suite (stdlib unittest)
         run: python skills/wiki-governor/scripts/test_health_score.py
 
