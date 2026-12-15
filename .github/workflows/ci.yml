@@ -273,6 +273,9 @@ jobs:
       - name: wiki-librarian — Law 10 overlap regression suite (stdlib unittest)
         run: python skills/wiki-librarian/scripts/test_law10_overlap.py
 
+      - name: wiki-operator — eval checker regression suite (stdlib unittest)
+        run: python skills/wiki-operator/scripts/test_check_operator_run.py
+
       - name: wiki-governor — health_score.py regression suite (stdlib unittest)
         run: python skills/wiki-governor/scripts/test_health_score.py
 
