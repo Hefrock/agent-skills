@@ -83,7 +83,67 @@ def canonicalize_id(url: str, id_hint: str | None = None) -> str:
 
 # ── Pure vector math ─────────────────────────────────────────────────────
 
-def cosine_similarity(a: list[float], b: list[float]) -> float:
+# ── No-key lexical fingerprints (the alternative to Gemini embeddings) ──
+#
+# The podcast's voices no longer use Google, so the embedding call per story
+# was the last thing that needed GEMINI_API_KEY. A fingerprint is a bag of
+# content words and adjacent word pairs from title + summary, compared by
+# the same cosine similarity. Canonical-ID matching (classify_story) already
+# catches the same item twice; similarity only has to catch the same story
+# at a different URL. DEFAULT_LEXICAL_SIMILARITY_THRESHOLD is provisional,
+# chosen to be about as strict as the embedding threshold (near-identical
+# text only) until compare_methods() has been run on real days.
+
+DEFAULT_LEXICAL_SIMILARITY_THRESHOLD = 0.8
+
+_STOPWORDS = frozenset("""
+a about above after again against all also am an and any are as at be because been before being below between
+both but by can could did do does doing down during each few for from further had has have having he her here hers
+him his how i if in into is it its itself just me more most my new no nor not now of off on once only or other our
+ours out over own said same says she should so some such than that the their theirs them then there these they
+this those through to too under until up very via was we were what when where which while who whom why will with
+would you your
+""".split())
+_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def _content_words(text: str) -> list[str]:
+    words = []
+    for word in _WORD_RE.findall(text.lower()):
+        if word in _STOPWORDS or (len(word) < 2 and not word.isdigit()):
+            continue
+        if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+            word = word[:-1]  # crude plural folding: "hospitals" and "hospital" match
+        words.append(word)
+    return words
+
+
+def lexical_fingerprint(text: str) -> dict[str, int]:
+    """Counts of content words and adjacent content-word pairs. Pure."""
+    words = _content_words(text)
+    counts: dict[str, int] = {}
+    for token in words + [f"{a} {b}" for a, b in zip(words, words[1:])]:
+        counts[token] = counts.get(token, 0) + 1
+    return counts
+
+
+def embed_lexical(text: str, api_key=None) -> dict[str, int]:
+    """Drop-in for embed_text's (text, api_key) signature; needs no key."""
+    return lexical_fingerprint(text)
+
+
+def cosine_similarity(a, b) -> float:
+    """Cosine similarity of two dense vectors (lists) or two sparse
+    fingerprints (dicts). A vector and a fingerprint come from different
+    methods and are never comparable: 0.0, so state saved by one method is
+    never matched against the other."""
+    if isinstance(a, dict) or isinstance(b, dict):
+        if not (isinstance(a, dict) and isinstance(b, dict)) or not a or not b:
+            return 0.0
+        dot = sum(count * b.get(token, 0) for token, count in a.items())
+        norm_a = math.sqrt(sum(c * c for c in a.values()))
+        norm_b = math.sqrt(sum(c * c for c in b.values()))
+        return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
     if len(a) != len(b):
         raise ValueError(f"Embedding dimension mismatch: {len(a)} vs {len(b)}")
     dot = sum(x * y for x, y in zip(a, b))
@@ -229,6 +289,44 @@ def record_story(store: dict, canonical_id: str, title: str, embedding: list[flo
         "run_ids": [current_date],
     })
     return store
+
+
+# ── Calibration ─────────────────────────────────────────────────────────
+
+def compare_methods(
+    texts: list[str],
+    embeddings: list[list[float]],
+    embedding_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+    lexical_thresholds: tuple = (0.5, 0.6, 0.7, 0.8, 0.9),
+    top: int = 10,
+) -> dict:
+    """For one day's items, which pairs does each method call duplicates?
+    The embedding method is the reference (it is what ran until now), not
+    ground truth. Returns pair counts, per-lexical-threshold agreement with
+    the embedding decisions, and the most lexically similar pairs with both
+    scores, so the threshold can be chosen from real data. Pure."""
+    if len(texts) != len(embeddings):
+        raise ValueError(f"texts and embeddings must be the same length, got {len(texts)} and {len(embeddings)}")
+    fingerprints = [lexical_fingerprint(t) for t in texts]
+    pairs = []
+    for i in range(len(texts)):
+        for j in range(i + 1, len(texts)):
+            pairs.append((i, j, cosine_similarity(embeddings[i], embeddings[j]), cosine_similarity(fingerprints[i], fingerprints[j])))
+    reference = {(i, j) for i, j, emb, _ in pairs if emb >= embedding_threshold}
+    rows = []
+    for threshold in lexical_thresholds:
+        lexical = {(i, j) for i, j, _, lex in pairs if lex >= threshold}
+        rows.append({"threshold": threshold, "duplicates": len(lexical), "both": len(lexical & reference),
+                     "embedding_only": len(reference - lexical), "lexical_only": len(lexical - reference)})
+    ranked = sorted(pairs, key=lambda p: (p[3], p[2]), reverse=True)[:top]
+    return {
+        "pairs": len(pairs),
+        "embedding_threshold": embedding_threshold,
+        "embedding_duplicates": len(reference),
+        "lexical": rows,
+        "top_pairs": [{"a": i, "b": j, "embedding": round(emb, 3), "lexical": round(lex, 3),
+                       "a_text": texts[i][:90], "b_text": texts[j][:90]} for i, j, emb, lex in ranked],
+    }
 
 
 # ── Network wrapper (not used by anything above) ────────────────────────

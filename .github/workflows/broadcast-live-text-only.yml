@@ -134,7 +134,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/out"
-          python skills/broadcast/scripts/orchestrate.py --data-dir "$DATA_DIR/run" --text-only \
+          python skills/broadcast/scripts/orchestrate.py --data-dir "$DATA_DIR/run" --text-only --dedup-compare \
             --max-results-per-source "$MAX_RESULTS" 2>&1 | tee "$RUNNER_TEMP/out/text-only.log"
 
       - name: Crossref retraction classifier vs. a known-retracted paper
@@ -557,6 +557,16 @@ jobs:
                            f"calls embed={c['embed']} narrate={c['narrate']} synth={c['synth']} cache_hits={c['synth_cache_hits']} "
                            f"ingest_failures={len(r['ingest_failed'])} embed_failures={len(r['embed_failed'])} "
                            f"pinned={r['pinned_count']} skipped_no_summary={r['pinned_skipped_no_summary_count']}")
+                  cmp = r.get("dedup_comparison")
+                  if cmp:
+                      rows = "; ".join(f"lexical>={row['threshold']}: {row['duplicates']} dup ({row['both']} agree, {row['embedding_only']} embedding-only, {row['lexical_only']} lexical-only)" for row in cmp["lexical"])
+                      annotate("notice", "Dedup comparison",
+                               f"{cmp['pairs']} story pairs; embedding>={cmp['embedding_threshold']}: {cmp['embedding_duplicates']} duplicates; {rows}")
+                      tops = " || ".join(f"lex {p['lexical']} emb {p['embedding']}: [{p['a_text']}] vs [{p['b_text']}]" for p in cmp["top_pairs"][:5])
+                      annotate("notice", "Dedup top pairs", tops)
+                      out += ["### Duplicate detection: lexical vs embedding", "", f"{cmp['pairs']} pairs; embedding duplicates: {cmp['embedding_duplicates']}", ""]
+                      out += [f"- lexical >= {row['threshold']}: {row['duplicates']} duplicates, {row['both']} agree, {row['embedding_only']} embedding-only, {row['lexical_only']} lexical-only" for row in cmp["lexical"]]
+                      out += [""] + [f"- lexical {p['lexical']}, embedding {p['embedding']}: {p['a_text']} / {p['b_text']}" for p in cmp["top_pairs"]] + [""]
                   if not r["qa_passed"]:
                       bad = [f"{ch['check']}: {ch['detail']}" for ch in r["qa_checks"] if not ch["passed"]]
                       annotate("error", "Text-only QA failed", "; ".join(bad) or "qa_passed is false but no failed check was listed")
