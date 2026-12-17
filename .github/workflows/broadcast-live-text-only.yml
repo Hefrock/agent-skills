@@ -24,6 +24,12 @@ name: broadcast live text-only check
 #   6. Does ffmpeg install on the runner, and does it decode real edge-tts MP3s
 #      into the 24 kHz mono audio our assembler expects? (The runner has no
 #      ffmpeg by default.)
+#   7. How long would a day's episode be? (Word counts of the real archive and
+#      the real script, at the measured 160 words per minute.)
+#   8. Does a real episode come out end to end with the free voices? (A full
+#      orchestrate.py run with --voice-backend edge --no-narration: no Gemini
+#      narration or TTS, but its own ~100 embedding calls. The episode MP3 is in
+#      the run's artifact, to listen to.)
 #
 # Deliberately separate from broadcast-live-smoke-test.yml and
 # broadcast-scheduled.yml: both of those run a full episode (narration + TTS),
@@ -53,6 +59,10 @@ on:
         description: "Also run the edge-tts burst test and the ffmpeg install and decode check (no key needed)"
         default: true
         type: boolean
+      edge_episode:
+        description: "Also produce a real episode with the free voices (no Gemini narration or TTS; about 100 more embedding calls)"
+        default: true
+        type: boolean
       burst_segments:
         description: "Segments in the burst test (about 150 words each; a daily episode is roughly 10 to 14)"
         default: "12"
@@ -65,7 +75,7 @@ jobs:
   live-text-only:
     name: dry run, text-only run, Crossref check, edge-tts check
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       MAX_RESULTS: ${{ inputs.max_results_per_source }}
       BURST_SEGMENTS: ${{ inputs.burst_segments }}
@@ -471,14 +481,33 @@ jobs:
               sys.exit(1)
           PY
 
+      - name: Episode end to end with the free voices (--voice-backend edge --no-narration)
+        id: edgeepisode
+        if: inputs.edge_episode && steps.key.outputs.has_key == 'true'
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REGULATIONS_GOV_API_KEY: ${{ secrets.REGULATIONS_GOV_API_KEY }}
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          python -m pip install --quiet "edge-tts==7.4.2"
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+          python skills/broadcast/scripts/orchestrate.py --data-dir "$DATA_DIR/episode" --voice-backend edge --no-narration \
+            --max-results-per-source "$MAX_RESULTS" 2>&1 | tee "$RUNNER_TEMP/out/episode.log"
+
       - name: Summarize
         if: always()
         env:
           HAS_KEY: ${{ steps.key.outputs.has_key }}
           TEXTONLY_OUTCOME: ${{ steps.textonly.outcome }}
+          EPISODE_OUTCOME: ${{ steps.edgeepisode.outcome }}
         run: |
           python3 - <<'PY'
-          import glob, json, os
+          import glob, json, os, shutil, subprocess
 
 
           # Annotations are readable through the check-runs API; the summary page is not.
@@ -541,6 +570,67 @@ jobs:
               elif not reports:
                   annotate("error", "Text-only run", f"step_outcome={outcome} but no report.json was produced")
 
+          WPM = 160  # measured live on 2026-12-17 from decoded edge-tts audio
+
+
+          def words(text):
+              return len(str(text).split())
+
+
+          # 7. How long would a day's episode be, read as written?
+          for archive_path in sorted(glob.glob(os.path.join(os.environ["DATA_DIR"], "run", "archive", "*.json"))):
+              entries = json.load(open(archive_path))
+              counts = sorted(words(e["headline"]) + words(e["summary"]) for e in entries)
+              script_path = os.path.join(os.environ["DATA_DIR"], "run", "episodes", os.path.basename(archive_path)[:-5], "script.json")
+              script_words = 0
+              if os.path.exists(script_path):
+                  script_words = sum(words(seg["text"]) for seg in json.load(open(script_path))["segments"])
+              if counts:
+                  median = counts[len(counts) // 2]
+                  out += ["## Episode length from real stories", "",
+                          f"- {len(counts)} stories: headline + summary words min {counts[0]}, median {median}, max {counts[-1]}, total {sum(counts)}",
+                          f"- Whole script as written (intro, disclosure, stories, outro): {script_words} words, about {script_words / WPM:.1f} minutes at {WPM} words per minute", ""]
+                  annotate("notice", "Episode length",
+                           f"{len(counts)} stories; words per story min {counts[0]} median {median} max {counts[-1]}; "
+                           f"script {script_words} words, about {script_words / WPM:.1f} min at {WPM} wpm")
+
+          # 8. A real episode with the free voices
+          episode_outcome = os.environ.get("EPISODE_OUTCOME", "")
+          if episode_outcome:
+              reports = sorted(glob.glob(os.path.join(os.environ["DATA_DIR"], "episode", "episodes", "*", "report.json")))
+              for path in reports:
+                  r = json.load(open(path))
+                  mp3 = os.path.join(os.path.dirname(path), "episode.mp3")
+                  duration = None
+                  if os.path.exists(mp3) and shutil.which("ffprobe"):
+                      probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", mp3],
+                                             capture_output=True, text=True)
+                      duration = float(probe.stdout.strip()) if probe.returncode == 0 and probe.stdout.strip() else None
+                  script_words = 0
+                  script_path = os.path.join(os.path.dirname(path), "script.json")
+                  if os.path.exists(script_path):
+                      script_words = sum(words(seg["text"]) for seg in json.load(open(script_path))["segments"])
+                  c = r["call_counts"]
+                  detail = (f"step_outcome={episode_outcome} produced={r['episode_produced']} backend={r.get('voice_backend')} "
+                            f"segments={r['segment_count']} synth_calls={c['synth']} synth_failed={len(r['synth_failed'])} "
+                            f"mp3_bytes={r.get('episode_mp3_bytes')} duration_s={duration if duration is None else round(duration, 1)} "
+                            f"words={script_words} embed={c['embed']} embed_failures={len(r['embed_failed'])} qa_passed={r['qa_passed']}")
+                  out += ["## Episode with the free voices", "", f"- {detail}",
+                          "- The MP3 is in this run's artifact under broadcast-data/episode/episodes/<date>/episode.mp3.", ""]
+                  if r["episode_produced"] and "episode_mp3_error" not in r:
+                      annotate("notice", "Edge episode", detail)
+                  else:
+                      problems = [f"{f.get('segment_type')}: {f['error'][:150]}" for f in r["synth_failed"][:3]]
+                      if "episode_mp3_error" in r:
+                          problems.append(r["episode_mp3_error"][:200])
+                      annotate("error", "Edge episode", detail + "; " + "; ".join(problems))
+              if episode_outcome == "failure" and not reports:
+                  log_path = os.path.join(os.environ["RUNNER_TEMP"], "out", "episode.log")
+                  tail = ""
+                  if os.path.exists(log_path):
+                      tail = " | ".join(open(log_path, errors="replace").read().strip().splitlines()[-12:])[-1500:]
+                  annotate("error", "Edge episode", f"step failed before writing a report; log tail: {tail}")
+
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write("\n".join(out) + "\n")
           PY
@@ -554,5 +644,8 @@ jobs:
             ${{ runner.temp }}/out/**
             ${{ runner.temp }}/broadcast-data/run/archive/**
             ${{ runner.temp }}/broadcast-data/run/episodes/**/report.json
+            ${{ runner.temp }}/broadcast-data/episode/episodes/**/episode.mp3
+            ${{ runner.temp }}/broadcast-data/episode/episodes/**/report.json
+            ${{ runner.temp }}/broadcast-data/episode/episodes/**/script.json
           retention-days: 14
           if-no-files-found: warn

@@ -55,6 +55,7 @@ import narrate  # noqa: E402
 import qa_gate  # noqa: E402
 import audio_synth  # noqa: E402
 import archive  # noqa: E402
+import edge_voice  # noqa: E402
 
 DEFAULT_MAX_RESULTS_PER_SOURCE = 10
 # 6s (~10 calls/minute) is deliberately conservative, not a guess: a 2s
@@ -528,8 +529,16 @@ def main() -> int:
     parser.add_argument("--date", default=date.today().isoformat(), help="Run date, ISO format (default: today).")
     parser.add_argument("--max-results-per-source", type=int, default=DEFAULT_MAX_RESULTS_PER_SOURCE)
     parser.add_argument(
-        "--synth-delay-seconds", type=float, default=DEFAULT_SYNTH_DELAY_SECONDS,
-        help="Pause between synthesize_text() calls, to stay under Gemini TTS's real rate limit (confirmed live: a tight sequential loop with no delay hit HTTP 429s and read timeouts).",
+        "--synth-delay-seconds", type=float, default=None,
+        help=f"Pause between voice synthesis calls. Default: {DEFAULT_SYNTH_DELAY_SECONDS} s for the Gemini backend, to stay under "
+        "Gemini TTS's real rate limit (confirmed live: a tight sequential loop with no delay hit HTTP 429s and read timeouts); "
+        "0 for the edge backend, whose live bursts needed no pacing.",
+    )
+    parser.add_argument(
+        "--voice-backend", choices=["gemini", "edge"], default="gemini",
+        help="'gemini' (default): Gemini TTS, stdlib only, uses the API key's TTS quota. 'edge': free Microsoft Edge voices via "
+        f"edge_voice.py; needs `pip install {edge_voice.EDGE_TTS_REQUIREMENT}` and ffmpeg, uses an unofficial endpoint that can "
+        "change without notice, and also writes episode.mp3. Embeddings still use GEMINI_API_KEY either way.",
     )
     parser.add_argument(
         "--embed-delay-seconds", type=float, default=DEFAULT_EMBED_DELAY_SECONDS,
@@ -611,23 +620,57 @@ def main() -> int:
         print(json.dumps(result, indent=2))
         return 0
 
-    synth_cache_dir = os.path.join(args.data_dir, "audio_cache") if args.audio_cache else None
+    edge = args.voice_backend == "edge"
+    synth_delay_seconds = args.synth_delay_seconds
+    if synth_delay_seconds is None:
+        synth_delay_seconds = 0.0 if edge else DEFAULT_SYNTH_DELAY_SECONDS
+
+    voice_kwargs = {}
+    if edge and not args.text_only:
+        # Fail before ingest, embeddings or evidence pinning spend anything.
+        try:
+            edge_voice.check_available()
+        except edge_voice.VoiceBackendUnavailable as e:
+            print(f"--voice-backend edge: {e}", file=sys.stderr)
+            return 2
+        synth_fn, synth_dialogue_fn = edge_voice.make_synth_fns()
+        voice_kwargs = {"synth_fn": synth_fn, "synth_dialogue_fn": synth_dialogue_fn}
+
+    # The audio cache is keyed on segment text only, so each backend gets its own
+    # directory: an edge episode must never pick up a Gemini-voiced segment.
+    cache_root = os.path.join(args.data_dir, "audio_cache")
+    synth_cache_dir = (os.path.join(cache_root, "edge") if edge else cache_root) if args.audio_cache else None
 
     with evidence_pinning_client.EvidencePinningClient(store_path=evidence_store_path) as client:
         result = run_episode(
             args.date, registry, store, client, api_key,
-            max_results_per_source=args.max_results_per_source, synth_delay_seconds=args.synth_delay_seconds,
+            max_results_per_source=args.max_results_per_source, synth_delay_seconds=synth_delay_seconds,
             enable_narration=args.enable_narration, narration_success_threshold=args.narration_success_threshold,
             normalize_audio=args.normalize_audio, inter_segment_silence_ms=args.inter_segment_silence_ms,
             synth_cache_dir=synth_cache_dir,
             top_three_count=args.top_three_count, quick_hits_count=args.quick_hits_count,
             host_style=args.host_style, text_only=args.text_only, embed_delay_seconds=args.embed_delay_seconds,
+            **voice_kwargs,
         )
 
     dedup_store.save_store(result["store"], store_path)
 
     os.makedirs(episode_dir, exist_ok=True)
     report = _report_json(result)
+    report["voice_backend"] = args.voice_backend
+
+    mp3_failed = False
+    if edge and result["episode_audio"] is not None:
+        try:
+            mp3 = edge_voice.wav_to_mp3(result["episode_audio"]["full_episode_wav"])
+        except edge_voice.VoiceBackendError as e:
+            report["episode_mp3_error"] = str(e)
+            mp3_failed = True
+        else:
+            with open(os.path.join(episode_dir, "episode.mp3"), "wb") as f:
+                f.write(mp3)
+            report["episode_mp3_bytes"] = len(mp3)
+
     with open(os.path.join(episode_dir, "report.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
 
@@ -653,6 +696,8 @@ def main() -> int:
     print(json.dumps(report, indent=2))
     if args.text_only:
         return 0 if report["qa_passed"] else 1
+    if mp3_failed:
+        return 1
     return 0 if report["episode_produced"] else 1
 
 

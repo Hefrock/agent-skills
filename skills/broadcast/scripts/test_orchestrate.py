@@ -27,6 +27,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -985,6 +986,119 @@ class SynthCacheWiring(RunEpisodeWiring):
         # No caching at all -> the second run repeats every real call the
         # first one made, none skipped.
         self.assertEqual(calls["n"], first_run_calls * 2)
+
+
+class VoiceBackendCli(unittest.TestCase):
+    """--voice-backend edge: the free edge-tts voices (edge_voice.py) instead of
+    Gemini TTS. Drives main() with ingest, embeddings, the evidence server and
+    the voice functions faked, and records what run_episode() was given."""
+
+    ITEMS = [
+        make_item("pubmed", "https://doi.org/10.1000/abc1", "FHIR interoperability advances clinical decision support"),
+        make_item("stat_news", "https://statnews.com/x", "Hospital adopts new scheduling software"),
+    ]
+
+    @staticmethod
+    def _fake_wav(*args, **kwargs):
+        return orchestrate.audio_synth._pcm_to_wav(b"\x00\x00" * 2400)
+
+    def _main(self, argv, available=True, mp3=b"ID3fake-mp3"):
+        class ClientCtx(FakeEvidenceClient):
+            def __init__(self, store_path=None):
+                super().__init__()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_embed_items(items, key, fn=None, **kw):
+            embeddings = [[float(i + 1), 2.0 * i, 1.0] for i, _ in enumerate(items)]
+            return {"items": items, "embeddings": embeddings, "failed": []}
+
+        def check():
+            if not available:
+                raise orchestrate.edge_voice.VoiceBackendUnavailable("the edge voice backend needs the edge-tts package")
+
+        def encode(wav):
+            if isinstance(mp3, Exception):
+                raise mp3
+            return mp3
+
+        stderr = io.StringIO()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with mock.patch.object(sys, "argv", ["orchestrate.py", "--data-dir", tmp, "--date", "2026-09-02"] + argv), \
+             mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}, clear=True), \
+             mock.patch.object(orchestrate, "ingest_all", return_value={"items": list(self.ITEMS), "failed": []}), \
+             mock.patch.object(orchestrate, "embed_items", side_effect=fake_embed_items), \
+             mock.patch.object(orchestrate.evidence_pinning_client, "EvidencePinningClient", ClientCtx), \
+             mock.patch.object(orchestrate.edge_voice, "check_available", side_effect=check) as checked, \
+             mock.patch.object(orchestrate.edge_voice, "make_synth_fns", return_value=(self._fake_wav, self._fake_wav)), \
+             mock.patch.object(orchestrate.edge_voice, "wav_to_mp3", side_effect=encode), \
+             mock.patch.object(orchestrate, "run_episode", wraps=orchestrate.run_episode) as run_episode, \
+             mock.patch.object(orchestrate.time, "sleep"), \
+             mock.patch.object(sys, "stdout", io.StringIO()), \
+             mock.patch.object(sys, "stderr", stderr):
+            code = orchestrate.main()
+        episode_dir = os.path.join(tmp, "episodes", "2026-09-02")
+        report_path = os.path.join(episode_dir, "report.json")
+        report = None
+        if os.path.exists(report_path):
+            with open(report_path, encoding="utf-8") as f:
+                report = json.load(f)
+        return {"code": code, "run_episode": run_episode, "checked": checked, "stderr": stderr.getvalue(),
+                "report": report, "episode_dir": episode_dir, "data_dir": tmp}
+
+    def test_default_backend_is_gemini_with_its_pacing_and_cache(self):
+        r = self._main(["--text-only"])
+        kwargs = r["run_episode"].call_args.kwargs
+        self.assertEqual(kwargs["synth_delay_seconds"], orchestrate.DEFAULT_SYNTH_DELAY_SECONDS)
+        self.assertTrue(kwargs["synth_cache_dir"].endswith("audio_cache"))
+        self.assertNotIn("synth_fn", kwargs)
+        self.assertEqual(r["report"]["voice_backend"], "gemini")
+        r["checked"].assert_not_called()
+
+    def test_edge_backend_produces_wav_and_mp3_with_no_pacing_and_its_own_cache(self):
+        r = self._main(["--voice-backend", "edge", "--no-narration"])
+        self.assertEqual(r["code"], 0, r["stderr"])
+        kwargs = r["run_episode"].call_args.kwargs
+        self.assertIs(kwargs["synth_fn"], self._fake_wav)
+        self.assertIs(kwargs["synth_dialogue_fn"], self._fake_wav)
+        self.assertEqual(kwargs["synth_delay_seconds"], 0.0)
+        # a separate cache, so Gemini-voiced segments cached by text are never mixed into an edge episode
+        self.assertTrue(kwargs["synth_cache_dir"].endswith(os.path.join("audio_cache", "edge")))
+        self.assertTrue(os.path.exists(os.path.join(r["episode_dir"], "episode.wav")))
+        with open(os.path.join(r["episode_dir"], "episode.mp3"), "rb") as f:
+            self.assertEqual(f.read(), b"ID3fake-mp3")
+        self.assertEqual(r["report"]["voice_backend"], "edge")
+        self.assertEqual(r["report"]["episode_mp3_bytes"], len(b"ID3fake-mp3"))
+        self.assertTrue(r["report"]["episode_produced"])
+
+    def test_explicit_synth_delay_is_honored_for_edge(self):
+        r = self._main(["--voice-backend", "edge", "--no-narration", "--synth-delay-seconds", "2"])
+        self.assertEqual(r["run_episode"].call_args.kwargs["synth_delay_seconds"], 2.0)
+
+    def test_missing_edge_dependencies_stop_the_run_before_it_spends_anything(self):
+        r = self._main(["--voice-backend", "edge", "--no-narration"], available=False)
+        self.assertEqual(r["code"], 2)
+        self.assertIn("edge-tts", r["stderr"])
+        r["run_episode"].assert_not_called()
+
+    def test_text_only_and_dry_run_do_not_need_the_edge_dependencies(self):
+        for extra in (["--text-only"], ["--dry-run"]):
+            r = self._main(["--voice-backend", "edge"] + extra, available=False)
+            self.assertEqual(r["code"], 0, (extra, r["stderr"]))
+            r["checked"].assert_not_called()
+
+    def test_mp3_encode_failure_fails_the_run_and_is_reported(self):
+        r = self._main(["--voice-backend", "edge", "--no-narration"],
+                       mp3=orchestrate.edge_voice.VoiceBackendError("ffmpeg could not encode the episode as MP3: boom"))
+        self.assertEqual(r["code"], 1)
+        self.assertIn("boom", r["report"]["episode_mp3_error"])
+        self.assertTrue(os.path.exists(os.path.join(r["episode_dir"], "episode.wav")))
+        self.assertFalse(os.path.exists(os.path.join(r["episode_dir"], "episode.mp3")))
 
 
 class MainApiKeyGate(unittest.TestCase):
