@@ -214,6 +214,47 @@ class EmbedItemsTests(unittest.TestCase):
         for item, emb in zip(result["items"], result["embeddings"]):
             self.assertEqual(emb, [float(item["title"][-1])])
 
+    def test_no_pacing_by_default(self):
+        items = [make_item("a", f"https://x/{i}", f"T{i}") for i in range(3)]
+        with mock.patch.object(orchestrate.time, "sleep") as sleep:
+            orchestrate.embed_items(items, "fake-key", embed_fn=lambda t, k: [1.0])
+        sleep.assert_not_called()
+
+    def test_delay_sleeps_between_calls_but_not_before_the_first_or_after_the_last(self):
+        items = [make_item("a", f"https://x/{i}", f"T{i}") for i in range(4)]
+        with mock.patch.object(orchestrate.time, "sleep") as sleep:
+            orchestrate.embed_items(items, "fake-key", embed_fn=lambda t, k: [1.0], delay_seconds=0.7)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.7, 0.7, 0.7])
+
+    def test_a_failed_item_still_counts_toward_pacing(self):
+        # the failed request still used a slot in the provider's window
+        items = [make_item("a", f"https://x/{i}", f"T{i}") for i in range(3)]
+
+        def embed_fn(text, key):
+            if text.startswith("T1"):
+                raise RuntimeError("boom")
+            return [1.0]
+
+        with mock.patch.object(orchestrate.time, "sleep") as sleep:
+            result = orchestrate.embed_items(items, "fake-key", embed_fn=embed_fn, delay_seconds=0.5)
+        self.assertEqual(len(result["failed"]), 1)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_run_episode_passes_the_embed_delay_through(self):
+        def fetch(source, n):
+            if source["key"] == "pubmed":
+                return [make_item("pubmed", "https://doi.org/10.1000/abc1", "FHIR interoperability advances clinical decision support")]
+            if source["key"] == "stat_news":
+                return [make_item("stat_news", "https://statnews.com/x", "Hospital adopts new scheduling software")]
+            return []
+
+        with mock.patch.object(orchestrate.time, "sleep") as sleep:
+            orchestrate.run_episode(
+                "2026-09-02", source_registry.load_registry(CONFIG_PATH), {"entries": []}, FakeEvidenceClient(), "fake-api-key",
+                fetch_fn=fetch, embed_fn=lambda t, k: [float(len(t)), 1.0, 2.0], text_only=True, embed_delay_seconds=0.25,
+            )
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.25])  # two items, so one pause
+
 
 class RunEpisodeWiring(unittest.TestCase):
     """Drives run_episode() fully end to end with fakes standing in for
@@ -796,7 +837,7 @@ class TextOnlyAndCallCounts(RunEpisodeWiring):
              mock.patch.object(sys, "argv", ["orchestrate.py", "--data-dir", tmp, "--date", "2026-09-02", "--text-only"]), \
              mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}, clear=True), \
              mock.patch.object(orchestrate, "ingest_all", return_value={"items": items, "failed": []}), \
-             mock.patch.object(orchestrate, "embed_items", side_effect=lambda its, key, fn=None: {
+             mock.patch.object(orchestrate, "embed_items", side_effect=lambda its, key, fn=None, **kw: {
                  "items": its, "embeddings": [self._fake_embed_fn(i["title"], key) for i in its], "failed": []}), \
              mock.patch.object(orchestrate.evidence_pinning_client, "EvidencePinningClient", ClientCtx), \
              mock.patch.object(sys, "stdout", stdout):
@@ -988,6 +1029,40 @@ class MainApiKeyGate(unittest.TestCase):
         self.assertEqual(exit_code, 2)
         self.assertIn("GEMINI_API_KEY", stderr)
         fake_run_episode.assert_not_called()
+
+    def _embed_delay_seen_by_main(self, extra_argv):
+        seen = {}
+
+        def fake_embed_items(items, key, fn=None, **kw):
+            seen.update(kw)
+            return {"items": [], "embeddings": [], "failed": []}
+
+        class ClientCtx(FakeEvidenceClient):
+            def __init__(self, store_path=None):
+                super().__init__()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(sys, "argv", ["orchestrate.py", "--data-dir", tmp, "--date", "2026-09-02", "--text-only"] + extra_argv), \
+             mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}, clear=True), \
+             mock.patch.object(orchestrate, "ingest_all", return_value={"items": [], "failed": []}), \
+             mock.patch.object(orchestrate, "embed_items", side_effect=fake_embed_items), \
+             mock.patch.object(orchestrate.evidence_pinning_client, "EvidencePinningClient", ClientCtx), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            orchestrate.main()
+        return seen.get("delay_seconds")
+
+    def test_cli_paces_embeddings_by_default(self):
+        self.assertEqual(self._embed_delay_seen_by_main([]), orchestrate.DEFAULT_EMBED_DELAY_SECONDS)
+        self.assertGreater(orchestrate.DEFAULT_EMBED_DELAY_SECONDS, 0)
+
+    def test_cli_embed_delay_can_be_turned_off(self):
+        self.assertEqual(self._embed_delay_seen_by_main(["--embed-delay-seconds", "0"]), 0.0)
 
     def test_text_only_flag_is_passed_through_to_run_episode(self):
         with tempfile.TemporaryDirectory() as tmp:

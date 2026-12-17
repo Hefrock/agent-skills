@@ -264,6 +264,8 @@ jobs:
           N = int(os.environ["BURST_SEGMENTS"])
           VOICES = ["en-US-AvaNeural", "en-US-AndrewNeural"]  # alternate, like the two hosts
           KBPS = 48  # edge-tts documents 48 kbps constant-bitrate MP3 output, so size gives duration
+          TIMEOUT = 120  # the first live burst saw calls up to 45 s
+          RETRY_PAUSE = 3  # the first live burst lost 1 of 12 to a transient ConnectionClosedBeforeAudio
 
           # Synthetic and fact-free on purpose: this tests the voice service, not the content.
           BASE = (
@@ -284,6 +286,14 @@ jobs:
               print(f"::{level} title=edge-tts burst::" + str(message).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
 
+          async def synth_once(text, voice, path):
+              await asyncio.wait_for(edge_tts.Communicate(text, voice).save(path), timeout=TIMEOUT)
+              size = os.path.getsize(path)
+              if size <= 2000:
+                  raise RuntimeError(f"implausibly small output ({size} bytes)")
+              return size
+
+
           async def main():
               rows = []
               for i in range(1, N + 1):
@@ -291,16 +301,23 @@ jobs:
                   text = f"Segment {i} of {N}. {BASE}"
                   path = os.path.join(BURST, f"seg-{i:02d}.mp3")
                   started = time.monotonic()
-                  try:
-                      await asyncio.wait_for(edge_tts.Communicate(text, voice).save(path), timeout=60)
-                      size = os.path.getsize(path)
-                      rows.append({"i": i, "voice": voice, "words": len(text.split()), "bytes": size,
-                                   "est_seconds": size * 8 / (KBPS * 1000), "wall_seconds": time.monotonic() - started,
-                                   "ok": size > 2000, "error": None if size > 2000 else f"implausibly small output ({size} bytes)"})
-                  except Exception as e:  # noqa: BLE001 - every failure is data here
-                      rows.append({"i": i, "voice": voice, "words": len(text.split()), "bytes": 0, "est_seconds": 0.0,
-                                   "wall_seconds": time.monotonic() - started, "ok": False,
-                                   "error": f"{type(e).__name__}: {e}".replace("\n", " ")[:200]})
+                  row = {"i": i, "voice": voice, "words": len(text.split()), "bytes": 0, "est_seconds": 0.0,
+                         "ok": False, "attempts": 0, "recovered": False, "error": None}
+                  for attempt in (1, 2):
+                      row["attempts"] = attempt
+                      try:
+                          row["bytes"] = await synth_once(text, voice, path)
+                          row["est_seconds"] = row["bytes"] * 8 / (KBPS * 1000)
+                          row["ok"], row["recovered"], row["error"] = True, attempt == 2, None
+                          break
+                      except Exception as e:  # noqa: BLE001 - every failure is data here
+                          row["error"] = f"{type(e).__name__}: {e}".replace("\n", " ")[:200]
+                          if os.path.exists(path):
+                              os.remove(path)  # never leave a partial or empty file for the decode step to trip on
+                          if attempt == 1:
+                              await asyncio.sleep(RETRY_PAUSE)
+                  row["wall_seconds"] = time.monotonic() - started
+                  rows.append(row)
               return rows
 
 
@@ -309,28 +326,31 @@ jobs:
           wall = time.monotonic() - started
           good = [r for r in rows if r["ok"]]
           bad = [r for r in rows if not r["ok"]]
+          retried = [r for r in rows if r["attempts"] > 1]
+          recovered = [r for r in rows if r["recovered"]]
           est_total = sum(r["est_seconds"] for r in good)
           words = sum(r["words"] for r in good)
           pace = words / (est_total / 60) if est_total else 0.0
           walls = [r["wall_seconds"] for r in rows]
-          result = {"segments": N, "ok": len(good), "failed": len(bad), "wall_seconds": wall, "audio_seconds_est": est_total,
-                    "words": words, "pace_wpm_est": pace, "rows": rows}
+          result = {"segments": N, "ok": len(good), "failed": len(bad), "retried": len(retried), "recovered": len(recovered),
+                    "wall_seconds": wall, "audio_seconds_est": est_total, "words": words, "pace_wpm_est": pace, "rows": rows}
           json.dump(result, open(os.path.join(OUT, "edge-burst.json"), "w"), indent=2)
 
           lines = ["## edge-tts burst test", "",
-                   f"{len(good)} of {N} segments synthesized, about {est_total / 60:.1f} minutes of audio ({words} words, about {pace:.0f} words per minute by file size), "
-                   f"in {wall:.0f} s of wall time (per call: mean {statistics.mean(walls):.1f} s, max {max(walls):.1f} s).", "",
-                   "| segment | voice | bytes | approx. audio s | wall s | ok |", "|---|---|---|---|---|---|"]
-          lines += [f"| {r['i']} | `{r['voice']}` | {r['bytes']} | {r['est_seconds']:.1f} | {r['wall_seconds']:.1f} | {'yes' if r['ok'] else 'NO'} |" for r in rows]
+                   f"{len(good)} of {N} segments synthesized ({len(retried)} needed a retry, {len(recovered)} recovered), about {est_total / 60:.1f} minutes of audio "
+                   f"({words} words, about {pace:.0f} words per minute by file size), in {wall:.0f} s of wall time "
+                   f"(per segment incl. retries: mean {statistics.mean(walls):.1f} s, max {max(walls):.1f} s).", "",
+                   "| segment | voice | bytes | approx. audio s | wall s | attempts | ok |", "|---|---|---|---|---|---|---|"]
+          lines += [f"| {r['i']} | `{r['voice']}` | {r['bytes']} | {r['est_seconds']:.1f} | {r['wall_seconds']:.1f} | {r['attempts']} | {'yes' if r['ok'] else 'NO'} |" for r in rows]
           lines += [""] + [f"- segment {r['i']}: {r['error']}" for r in bad]
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
               fh.write("\n".join(lines) + "\n")
 
-          detail = (f"{len(good)}/{N} ok; about {est_total / 60:.1f} min of audio, {words} words, ~{pace:.0f} wpm by file size; "
-                    f"wall {wall:.0f}s, per call mean {statistics.mean(walls):.1f}s max {max(walls):.1f}s")
+          detail = (f"{len(good)}/{N} ok ({len(retried)} retried once, {len(recovered)} recovered); about {est_total / 60:.1f} min of audio, "
+                    f"{words} words, ~{pace:.0f} wpm by file size; wall {wall:.0f}s, per segment mean {statistics.mean(walls):.1f}s max {max(walls):.1f}s")
           if bad:
               # failures that start partway and then continue are the signature of throttling
-              annotate("error", f"{len(bad)}/{N} FAILED at segments {[r['i'] for r in bad]}; first error: {bad[0]['error']}; {detail}")
+              annotate("error", f"{len(bad)}/{N} FAILED after a retry at segments {[r['i'] for r in bad]}; first error: {bad[0]['error']}; {detail}")
               sys.exit(1)
           annotate("notice", detail)
           PY
@@ -354,6 +374,7 @@ jobs:
           BURST = os.path.join(os.environ["RUNNER_TEMP"], "burst")
           RATE, SAMPLE_BYTES = 24000, 2  # what audio_synth.py's assembler expects: 24 kHz mono 16-bit PCM
           GAP_SECONDS = 0.4  # audio_synth.DEFAULT_INTER_SEGMENT_SILENCE_MS
+          MIN_BYTES = 2000
 
 
           def annotate(level, message):
@@ -364,61 +385,90 @@ jobs:
               return subprocess.run(cmd, input=data, capture_output=True, check=True).stdout
 
 
-          files = sorted(glob.glob(os.path.join(BURST, "seg-*.mp3")))
-          if not files:
-              annotate("error", "no burst MP3s to decode (did the burst step run and succeed?)")
+          def pick_files():
+              """Decode only segments the burst step marked ok; fall back to size when its JSON is missing."""
+              burst_json = os.path.join(OUT, "edge-burst.json")
+              if os.path.exists(burst_json):
+                  rows = json.load(open(burst_json)).get("rows", [])
+                  wanted = [os.path.join(BURST, f"seg-{r['i']:02d}.mp3") for r in rows if r.get("ok")]
+                  skipped = [r["i"] for r in rows if not r.get("ok")]
+                  return [f for f in wanted if os.path.exists(f)], skipped
+              files = sorted(glob.glob(os.path.join(BURST, "seg-*.mp3")))
+              return [f for f in files if os.path.getsize(f) > MIN_BYTES], []
+
+
+          def check():
+              files, skipped = pick_files()
+              if not files:
+                  annotate("error", "no usable burst MP3s to decode (did the burst step run and succeed?)")
+                  sys.exit(1)
+
+              version = run(["ffmpeg", "-version"]).decode().splitlines()[0]
+              install_seconds = os.environ.get("FFMPEG_INSTALL_SECONDS", "?")
+              rows, pcm_all = [], b""
+              for f in files:
+                  probe = json.loads(run(["ffprobe", "-v", "error", "-print_format", "json",
+                                          "-show_entries", "stream=sample_rate,channels,codec_name:format=duration", "-i", f]))
+                  stream = probe["streams"][0]
+                  pcm = run(["ffmpeg", "-loglevel", "error", "-i", f, "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-"])
+                  rows.append({"file": os.path.basename(f), "codec": stream["codec_name"], "sample_rate": int(stream["sample_rate"]),
+                               "channels": int(stream["channels"]), "probe_seconds": float(probe["format"]["duration"]),
+                               "decoded_seconds": len(pcm) / (RATE * SAMPLE_BYTES)})
+                  pcm_all += pcm + b"\0" * int(RATE * SAMPLE_BYTES * GAP_SECONDS)
+
+              episode = run(["ffmpeg", "-loglevel", "error", "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-i", "-",
+                             "-codec:a", "libmp3lame", "-b:a", "48k", "-f", "mp3", "-"], data=pcm_all)
+              episode_path = os.path.join(BURST, "episode.mp3")
+              open(episode_path, "wb").write(episode)
+              episode_probe = float(json.loads(run(["ffprobe", "-v", "error", "-print_format", "json", "-show_entries", "format=duration", "-i", episode_path]))["format"]["duration"])
+
+              decoded = sum(r["decoded_seconds"] for r in rows)
+              expected = decoded + GAP_SECONDS * len(rows)
+              rates = sorted({(r["sample_rate"], r["channels"]) for r in rows})
+              words = 0
+              burst_json = os.path.join(OUT, "edge-burst.json")
+              if os.path.exists(burst_json):
+                  ok_rows = [r for r in json.load(open(burst_json)).get("rows", []) if r.get("ok")]
+                  words = sum(r["words"] for r in ok_rows)
+              pace = words / (decoded / 60) if decoded and words else 0.0
+
+              summary = ["## ffmpeg and real-MP3 decode check", "", f"- `{version}`, install took {install_seconds} s",
+                         f"- Source MP3 format(s) (sample rate, channels): {rates}; codec {rows[0]['codec']}",
+                         f"- Decoded {len(rows)} MP3s to {RATE} Hz mono PCM: {decoded:.1f} s total (ffprobe said {sum(r['probe_seconds'] for r in rows):.1f} s)"
+                         + (f"; skipped failed segments {skipped}" if skipped else ""),
+                         f"- Assembled with {GAP_SECONDS} s gaps and re-encoded: {len(episode)} bytes, ffprobe {episode_probe:.1f} s (expected about {expected:.1f} s)"]
+              if pace:
+                  summary.append(f"- Real speaking pace from decoded audio: about {pace:.0f} words per minute")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(summary) + "\n")
+
+              detail = (f"{version.split(' Copyright')[0]}; install {install_seconds}s; decoded {len(rows)} MP3s"
+                        + (f" (skipped failed segments {skipped})" if skipped else "")
+                        + f", source format {rates}, {decoded:.1f}s audio; assembled MP3 {len(episode)} bytes, {episode_probe:.1f}s vs expected {expected:.1f}s"
+                        + (f"; real pace ~{pace:.0f} wpm" if pace else ""))
+              problems = []
+              if abs(episode_probe - expected) > max(1.0, 0.03 * expected):
+                  problems.append(f"assembled duration {episode_probe:.1f}s differs from expected {expected:.1f}s by more than 3%")
+              if rates != [(RATE, 1)]:
+                  # not fatal (the decode resamples), but the assembler's 24 kHz mono assumption should be known to be true
+                  annotate("warning", f"source MP3 format is {rates}, not {(RATE, 1)}; decoding resamples it")
+              if problems:
+                  annotate("error", "; ".join(problems) + "; " + detail)
+                  sys.exit(1)
+              annotate("notice", detail)
+
+
+          try:
+              check()
+          except SystemExit:
+              raise
+          except subprocess.CalledProcessError as e:
+              stderr = (e.stderr or b"").decode(errors="replace").strip().replace("\n", " | ")[-400:]
+              annotate("error", f"{os.path.basename(str(e.cmd[0]))} exited {e.returncode}; stderr: {stderr or '(none)'}")
               sys.exit(1)
-
-          version = run(["ffmpeg", "-version"]).decode().splitlines()[0]
-          install_seconds = os.environ.get("FFMPEG_INSTALL_SECONDS", "?")
-          rows, pcm_all = [], b""
-          for f in files:
-              probe = json.loads(run(["ffprobe", "-v", "error", "-print_format", "json",
-                                      "-show_entries", "stream=sample_rate,channels,codec_name:format=duration", "-i", f]))
-              stream = probe["streams"][0]
-              pcm = run(["ffmpeg", "-loglevel", "error", "-i", f, "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-"])
-              rows.append({"file": os.path.basename(f), "codec": stream["codec_name"], "sample_rate": int(stream["sample_rate"]),
-                           "channels": int(stream["channels"]), "probe_seconds": float(probe["format"]["duration"]),
-                           "decoded_seconds": len(pcm) / (RATE * SAMPLE_BYTES)})
-              pcm_all += pcm + b"\0" * int(RATE * SAMPLE_BYTES * GAP_SECONDS)
-
-          episode = run(["ffmpeg", "-loglevel", "error", "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-i", "-",
-                         "-codec:a", "libmp3lame", "-b:a", "48k", "-f", "mp3", "-"], data=pcm_all)
-          episode_path = os.path.join(BURST, "episode.mp3")
-          open(episode_path, "wb").write(episode)
-          episode_probe = float(json.loads(run(["ffprobe", "-v", "error", "-print_format", "json", "-show_entries", "format=duration", "-i", episode_path]))["format"]["duration"])
-
-          decoded = sum(r["decoded_seconds"] for r in rows)
-          expected = decoded + GAP_SECONDS * len(rows)
-          rates = sorted({(r["sample_rate"], r["channels"]) for r in rows})
-          words = 0
-          burst_json = os.path.join(OUT, "edge-burst.json")
-          if os.path.exists(burst_json):
-              words = json.load(open(burst_json)).get("words", 0)
-          pace = words / (decoded / 60) if decoded and words else 0.0
-
-          summary = ["## ffmpeg and real-MP3 decode check", "", f"- `{version}`, install took {install_seconds} s",
-                     f"- Source MP3 format(s) (sample rate, channels): {rates}; codec {rows[0]['codec']}",
-                     f"- Decoded {len(rows)} MP3s to {RATE} Hz mono PCM: {decoded:.1f} s total (ffprobe said {sum(r['probe_seconds'] for r in rows):.1f} s)",
-                     f"- Assembled with {GAP_SECONDS} s gaps and re-encoded: {len(episode)} bytes, ffprobe {episode_probe:.1f} s (expected about {expected:.1f} s)"]
-          if pace:
-              summary.append(f"- Real speaking pace from decoded audio: about {pace:.0f} words per minute")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
-              fh.write("\n".join(summary) + "\n")
-
-          detail = (f"{version.split(' Copyright')[0]}; install {install_seconds}s; decoded {len(rows)} MP3s, source format {rates}, "
-                    f"{decoded:.1f}s audio; assembled MP3 {len(episode)} bytes, {episode_probe:.1f}s vs expected {expected:.1f}s"
-                    + (f"; real pace ~{pace:.0f} wpm" if pace else ""))
-          problems = []
-          if abs(episode_probe - expected) > max(1.0, 0.03 * expected):
-              problems.append(f"assembled duration {episode_probe:.1f}s differs from expected {expected:.1f}s by more than 3%")
-          if rates != [(RATE, 1)]:
-              # not fatal (the decode resamples), but the assembler's 24 kHz mono assumption should be known to be true
-              annotate("warning", f"source MP3 format is {rates}, not {(RATE, 1)}; decoding resamples it")
-          if problems:
-              annotate("error", "; ".join(problems) + "; " + detail)
+          except Exception as e:  # noqa: BLE001 - the whole point is that no failure here is silent
+              annotate("error", f"{type(e).__name__}: {e}")
               sys.exit(1)
-          annotate("notice", detail)
           PY
 
       - name: Summarize
