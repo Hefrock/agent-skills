@@ -10,6 +10,11 @@ name: broadcast live text-only check
 #      TTS. report.json's call_counts is printed to the run summary.)
 #   3. Does the evidence server's Crossref retraction classifier agree with
 #      Crossref's real response for a known-retracted paper (Wakefield 1998)?
+#   4. Does the free edge-tts voice service work from a GitHub runner, for both
+#      host voices? (One sentence each, no key needed; also reports whether
+#      ffmpeg/ffprobe are installed on the runner.) Results are written as
+#      workflow annotations as well as the run summary, because annotations can
+#      be read through the check-runs API and the summary page cannot.
 #
 # Deliberately separate from broadcast-live-smoke-test.yml and
 # broadcast-scheduled.yml: both of those run a full episode (narration + TTS),
@@ -31,13 +36,17 @@ on:
         description: "Also check the Crossref retraction classifier against the Wakefield 1998 DOI"
         default: true
         type: boolean
+      check_edge_tts:
+        description: "Also check the free edge-tts voice service (one sentence per host voice; no key needed)"
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   live-text-only:
-    name: dry run, text-only run, Crossref check
+    name: dry run, text-only run, Crossref check, edge-tts check
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -132,6 +141,61 @@ jobs:
           fs.writeFileSync(`${process.env.RUNNER_TEMP}/out/crossref.json`, JSON.stringify({ doi, verdict, update_to: m["update-to"] ?? null, updated_by: m["updated-by"] ?? null, relation: m.relation ?? null }, null, 2));
           if (verdict.status !== "retracted") process.exit(1);
           JS
+
+      - name: edge-tts voice check (one sentence per host voice)
+        id: edge
+        if: inputs.check_edge_tts
+        continue-on-error: true
+        run: |
+          python -m pip install --quiet "edge-tts==7.4.2"
+          mkdir -p "$RUNNER_TEMP/out"
+          python - <<'PY'
+          import asyncio, os, shutil, sys
+
+          import edge_tts
+
+          OUT = os.path.join(os.environ["RUNNER_TEMP"], "out")
+          VOICES = {"host1": "en-US-AvaNeural", "host2": "en-US-AndrewNeural"}
+          TEXT = "This is a one sentence voice check for the daily healthcare AI briefing."
+          KBPS = 48  # edge-tts documents 48 kbps constant-bitrate MP3 output, so size gives duration
+
+
+          async def synth(voice, path):
+              await asyncio.wait_for(edge_tts.Communicate(TEXT, voice).save(path), timeout=60)
+
+
+          rows, failures = [], []
+          for host, voice in VOICES.items():
+              path = os.path.join(OUT, f"edge-{host}.mp3")
+              try:
+                  asyncio.run(synth(voice, path))
+                  size = os.path.getsize(path)
+                  seconds = size * 8 / (KBPS * 1000)
+                  ok = size > 2000 and 1.0 <= seconds <= 20.0
+                  rows.append((host, voice, size, seconds, ok))
+                  if not ok:
+                      failures.append(f"{voice}: implausible output ({size} bytes, about {seconds:.1f}s)")
+              except Exception as e:
+                  rows.append((host, voice, 0, 0.0, False))
+                  failures.append(f"{voice}: {type(e).__name__}: {e}".replace("\n", " ")[:300])
+
+          has_ffmpeg, has_ffprobe = shutil.which("ffmpeg") is not None, shutil.which("ffprobe") is not None
+
+          lines = ["## edge-tts voice check", "", "| host | voice | MP3 bytes | approx. seconds | ok |", "|---|---|---|---|---|"]
+          lines += [f"| {h} | `{v}` | {b} | {sec:.1f} | {'yes' if ok else 'NO'} |" for h, v, b, sec, ok in rows]
+          lines += ["", f"Runner tools: ffmpeg {'found' if has_ffmpeg else 'NOT found'}, ffprobe {'found' if has_ffprobe else 'NOT found'}."]
+          lines += [""] + [f"- FAILED: {f}" for f in failures]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+
+          # Annotations are readable through the check-runs API; the summary page is not.
+          print(f"::notice title=runner tools::ffmpeg={has_ffmpeg} ffprobe={has_ffprobe}")
+          if failures:
+              print("::error title=edge-tts voice check::" + " | ".join(failures))
+              sys.exit(1)
+          detail = ", ".join(f"{h} {v} {b} bytes (~{sec:.1f}s)" for h, v, b, sec, _ in rows)
+          print(f"::notice title=edge-tts voice check::OK: {detail}")
+          PY
 
       - name: Summarize
         if: always()
