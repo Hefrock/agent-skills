@@ -26,10 +26,11 @@ name: broadcast live text-only check
 #      ffmpeg by default.)
 #   7. How long would a day's episode be? (Word counts of the real archive and
 #      the real script, at the measured 160 words per minute.)
-#   8. Does a real episode come out end to end with the free voices? (A full
-#      orchestrate.py run with --voice-backend edge --no-narration: no Gemini
-#      narration or TTS, but its own ~100 embedding calls. The episode MP3 is in
-#      the run's artifact, to listen to.)
+#   8. Does a real episode come out end to end with the free voices? (Opt-in,
+#      off by default: a full orchestrate.py run with --voice-backend edge
+#      --no-narration, ~100 more embedding calls, MP3 in the run's artifact.
+#      This repo holds tooling only; the podcast's real episodes are produced
+#      and published in Hefrock/AI_Stylet.)
 #
 # Deliberately separate from broadcast-live-smoke-test.yml and
 # broadcast-scheduled.yml: both of those run a full episode (narration + TTS),
@@ -60,8 +61,8 @@ on:
         default: true
         type: boolean
       edge_episode:
-        description: "Also produce a real episode with the free voices (no Gemini narration or TTS; about 100 more embedding calls)"
-        default: true
+        description: "Also produce a test episode with the free voices (tooling check only; real episodes are made in AI_Stylet; about 100 more embedding calls)"
+        default: false
         type: boolean
       burst_segments:
         description: "Segments in the burst test (about 150 words each; a daily episode is roughly 10 to 14)"

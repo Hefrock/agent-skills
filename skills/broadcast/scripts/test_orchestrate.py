@@ -1092,6 +1092,21 @@ class VoiceBackendCli(unittest.TestCase):
             self.assertEqual(r["code"], 0, (extra, r["stderr"]))
             r["checked"].assert_not_called()
 
+    def test_show_name_reaches_the_script_and_archive(self):
+        # the podcast is "AI Stylet"; the name is spoken in the intro and becomes part of each feed GUID
+        r = self._main(["--text-only", "--show-name", "AI Stylet"])
+        self.assertEqual(r["run_episode"].call_args.kwargs["show_name"], "AI Stylet")
+        with open(os.path.join(r["episode_dir"], "script.json"), encoding="utf-8") as f:
+            script = json.load(f)
+        self.assertEqual(script["show_name"], "AI Stylet")
+        self.assertIn("AI Stylet", script["segments"][0]["text"])
+        with open(os.path.join(r["data_dir"], "archive", "2026-09-02.md"), encoding="utf-8") as f:
+            self.assertTrue(f.readline().startswith("# AI Stylet"))
+
+    def test_show_name_default_is_unchanged(self):
+        r = self._main(["--text-only"])
+        self.assertEqual(r["run_episode"].call_args.kwargs["show_name"], "Healthcare AI Briefing")
+
     def test_mp3_encode_failure_fails_the_run_and_is_reported(self):
         r = self._main(["--voice-backend", "edge", "--no-narration"],
                        mp3=orchestrate.edge_voice.VoiceBackendError("ffmpeg could not encode the episode as MP3: boom"))

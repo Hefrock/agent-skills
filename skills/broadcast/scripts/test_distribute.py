@@ -19,6 +19,8 @@ import unittest
 import wave
 import xml.etree.ElementTree as ET
 import json
+import subprocess
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -511,6 +513,93 @@ class PublishEpisode(unittest.TestCase):
         result = self._publish()
         self.assertEqual(result["episode_metadata"]["audio_byte_length"], os.path.getsize(result["audio_path"]))
 
+
+
+class PublishWithReleaseHostedMp3(PublishEpisode):
+    """The podcast's MP3s live as GitHub Release assets in AI_Stylet, and only
+    the feed and pages live in its docs/ (GitHub Pages). So publish_episode()
+    must be able to point the enclosure at an external URL for an
+    episode.mp3 without copying the audio into publish_dir, and keep the
+    Obsidian vault note out of the public folder."""
+
+    MP3_URL = "https://github.com/Hefrock/AI_Stylet/releases/download/ep-2026-09-02/episode-2026-09-02.mp3"
+
+    def setUp(self):
+        super().setUp()
+        self.mp3_path = os.path.join(self.data_dir, "episodes", self.run_date, "episode.mp3")
+        with open(self.mp3_path, "wb") as f:
+            f.write(b"ID3" + b"\x00" * 4997)  # 5000 bytes
+
+    def _publish_mp3(self, **kwargs):
+        kwargs.setdefault("audio_file", "episode.mp3")
+        kwargs.setdefault("audio_url", self.MP3_URL)
+        return distribute.publish_episode(self.data_dir, self.run_date, self.publish_dir, "https://example.com/", FEED_CONFIG, **kwargs)
+
+    def _enclosure(self):
+        root = ET.parse(os.path.join(self.publish_dir, "feed.xml")).getroot()
+        return root.find("channel/item/enclosure").attrib, root.find("channel/item")
+
+    def test_enclosure_points_at_the_release_asset_with_mp3_type_and_real_size(self):
+        self._publish_mp3(duration_seconds=576.6)
+        enclosure, _ = self._enclosure()
+        self.assertEqual(enclosure["url"], self.MP3_URL)
+        self.assertEqual(enclosure["type"], "audio/mpeg")
+        self.assertEqual(enclosure["length"], "5000")
+
+    def test_audio_is_not_copied_into_the_public_folder(self):
+        result = self._publish_mp3(duration_seconds=576.6)
+        self.assertFalse(os.path.exists(os.path.join(self.publish_dir, "episodes")))
+        self.assertEqual(result["audio_path"], self.mp3_path)
+
+    def test_given_duration_is_used(self):
+        self._publish_mp3(duration_seconds=576.6)
+        _, item = self._enclosure()
+        self.assertEqual(item.find("{http://www.itunes.com/dtds/podcast-1.0.dtd}duration").text, "00:09:37")
+
+    def test_mp3_duration_is_measured_with_ffprobe_when_not_given(self):
+        def fake_run(cmd, capture_output=None, text=None, check=None):
+            self.assertEqual(cmd[0], "ffprobe")
+            return subprocess.CompletedProcess(cmd, 0, "61.2\n", "")
+
+        with mock.patch.object(distribute.shutil, "which", return_value="/usr/bin/ffprobe"), \
+             mock.patch.object(distribute.subprocess, "run", side_effect=fake_run):
+            self._publish_mp3()
+        _, item = self._enclosure()
+        self.assertEqual(item.find("{http://www.itunes.com/dtds/podcast-1.0.dtd}duration").text, "00:01:01")
+
+    def test_mp3_without_ffprobe_or_a_given_duration_omits_itunes_duration(self):
+        with mock.patch.object(distribute.shutil, "which", return_value=None):
+            self._publish_mp3()
+        _, item = self._enclosure()
+        self.assertIsNone(item.find("{http://www.itunes.com/dtds/podcast-1.0.dtd}duration"))
+
+    def test_vault_note_can_be_written_outside_the_public_folder(self):
+        notes_dir = tempfile.mkdtemp(prefix="distribute-notes-")
+        self.addCleanup(shutil.rmtree, notes_dir, True)
+        result = self._publish_mp3(duration_seconds=10, vault_notes_dir=notes_dir)
+        self.assertEqual(result["vault_note_path"], os.path.join(notes_dir, f"{self.run_date}.md"))
+        self.assertTrue(os.path.exists(result["vault_note_path"]))
+        self.assertFalse(os.path.exists(os.path.join(self.publish_dir, "vault_notes")))
+
+    def test_wav_default_is_unchanged_when_no_new_arguments_are_given(self):
+        result = self._publish()
+        enclosure, _ = self._enclosure()
+        self.assertEqual(enclosure["type"], "audio/wav")
+        self.assertEqual(enclosure["url"], "https://example.com/episodes/2026-09-02.wav")
+        self.assertTrue(os.path.exists(result["audio_path"]))
+
+    def test_cli_passes_the_new_options_through(self):
+        notes_dir = tempfile.mkdtemp(prefix="distribute-notes-")
+        self.addCleanup(shutil.rmtree, notes_dir, True)
+        argv = ["distribute.py", "--data-dir", self.data_dir, "--date", self.run_date, "--publish-dir", self.publish_dir,
+                "--base-url", "https://example.com/", "--feed-link", "https://example.com/",
+                "--audio-file", "episode.mp3", "--audio-url", self.MP3_URL, "--duration-seconds", "576.6",
+                "--vault-notes-dir", notes_dir]
+        with mock.patch.object(sys, "argv", argv), mock.patch("sys.stdout"):
+            self.assertEqual(distribute.main(), 0)
+        enclosure, _ = self._enclosure()
+        self.assertEqual(enclosure["url"], self.MP3_URL)
+        self.assertTrue(os.path.exists(os.path.join(notes_dir, f"{self.run_date}.md")))
 
 if __name__ == "__main__":
     unittest.main()

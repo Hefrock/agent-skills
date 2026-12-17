@@ -535,6 +535,11 @@ def main() -> int:
         "0 for the edge backend, whose live bursts needed no pacing.",
     )
     parser.add_argument(
+        "--show-name", default="Healthcare AI Briefing",
+        help="Show name spoken in the intro and outro, used in the archive heading and in each feed item's title and GUID "
+        "(so set it before the first published episode). Default: %(default)s.",
+    )
+    parser.add_argument(
         "--voice-backend", choices=["gemini", "edge"], default="gemini",
         help="'gemini' (default): Gemini TTS, stdlib only, uses the API key's TTS quota. 'edge': free Microsoft Edge voices via "
         f"edge_voice.py; needs `pip install {edge_voice.EDGE_TTS_REQUIREMENT}` and ffmpeg, uses an unofficial endpoint that can "
@@ -650,7 +655,7 @@ def main() -> int:
             synth_cache_dir=synth_cache_dir,
             top_three_count=args.top_three_count, quick_hits_count=args.quick_hits_count,
             host_style=args.host_style, text_only=args.text_only, embed_delay_seconds=args.embed_delay_seconds,
-            **voice_kwargs,
+            show_name=args.show_name, **voice_kwargs,
         )
 
     dedup_store.save_store(result["store"], store_path)
