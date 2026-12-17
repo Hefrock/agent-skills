@@ -36,9 +36,14 @@ import json
 import math
 import os
 import re
+import sys
 import time
 import urllib.request
 from datetime import date, datetime, timedelta
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import gemini_retry  # noqa: E402
 
 DOI_RE = re.compile(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+")
 PMID_URL_RE = re.compile(r"pubmed\.ncbi\.nlm\.nih\.gov/(\d+)", re.IGNORECASE)
@@ -228,16 +233,37 @@ def record_story(store: dict, canonical_id: str, title: str, embedding: list[flo
 
 # ── Network wrapper (not used by anything above) ────────────────────────
 
-def embed_text(text: str, api_key: str, model: str = "gemini-embedding-001", timeout: float = 15.0) -> list[float]:
+def embed_text(
+    text: str,
+    api_key: str,
+    model: str = "gemini-embedding-001",
+    timeout: float = 15.0,
+    max_attempts: int = 4,
+    backoff_base_seconds: float = 2.0,
+) -> list[float]:
     """Call the Gemini API's embedContent endpoint. The one function in this
     module that touches the network — kept separate so everything above can
     be unit-tested without it. Requires outbound access to
     generativelanguage.googleapis.com; will fail under a default-deny egress
     policy that hasn't allowlisted that host (see mcp/evidence-pinning's
-    README for the same class of constraint)."""
+    README for the same class of constraint).
+
+    Retries HTTP 429 and read timeouts (and nothing else) up to max_attempts
+    times, honoring the server's Retry-After when it sends one, via the same
+    gemini_retry policy narration and TTS use. Added after a live run
+    (2026-12-17, 95 embeddings in about 36 seconds) got one 429 and, with a
+    single attempt, lost that story from the day's ranking. Retries are not
+    counted in orchestrate's call_counts, so those remain a lower bound on
+    quota used."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent?key={api_key}"
     payload = json.dumps({"content": {"parts": [{"text": text}]}}).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    return body["embedding"]["values"]
+    for attempt in range(max_attempts):
+        try:
+            req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            return body["embedding"]["values"]
+        except Exception as e:
+            if attempt == max_attempts - 1 or not gemini_retry.is_retryable(e):
+                raise
+            time.sleep(gemini_retry.retry_delay_seconds(e, attempt, backoff_base_seconds))

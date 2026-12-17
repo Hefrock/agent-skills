@@ -21,6 +21,9 @@ import shutil
 import sys
 import tempfile
 import unittest
+import urllib.error
+from email.message import Message
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "dedup_store.py")
@@ -256,6 +259,101 @@ class StorePersistence(unittest.TestCase):
         dedup_store.save_store({"entries": []}, self.path)
         siblings = os.listdir(os.path.dirname(self.path))
         self.assertEqual(siblings, ["store.json"])
+
+
+class FakeResponse:
+    def __init__(self, body: dict):
+        self._raw = json.dumps(body).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self._raw
+
+
+def http_error(code: int, retry_after: str | None = None) -> urllib.error.HTTPError:
+    headers = Message()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return urllib.error.HTTPError("https://example.invalid/embed", code, f"HTTP {code}", headers, None)
+
+
+GOOD = FakeResponse({"embedding": {"values": [0.1, 0.2, 0.3]}})
+
+
+class EmbedTextRetry(unittest.TestCase):
+    """embed_text() had a single attempt, so one HTTP 429 dropped that story
+    from the day's ranking. A live run on 2026-12-17 (95 embeddings in about 36
+    seconds) hit exactly one 429. It now retries 429s and read timeouts with
+    the server's Retry-After when given, and nothing else."""
+
+    def _embed(self, side_effect, **kwargs):
+        with mock.patch.object(dedup_store.urllib.request, "urlopen", side_effect=side_effect) as urlopen, \
+             mock.patch.object(dedup_store.time, "sleep") as sleep:
+            try:
+                result = dedup_store.embed_text("some text", "fake-key", **kwargs)
+                error = None
+            except Exception as e:  # noqa: BLE001 - the test inspects whichever error escapes
+                result, error = None, e
+        return result, error, urlopen, sleep
+
+    def test_success_on_first_try_never_sleeps(self):
+        result, error, urlopen, sleep = self._embed([GOOD])
+        self.assertEqual(result, [0.1, 0.2, 0.3])
+        self.assertIsNone(error)
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_429_with_retry_after_waits_that_long_then_succeeds(self):
+        result, error, urlopen, sleep = self._embed([http_error(429, "3"), GOOD])
+        self.assertEqual(result, [0.1, 0.2, 0.3])
+        self.assertEqual(urlopen.call_count, 2)
+        sleep.assert_called_once_with(3.0)
+
+    def test_429_without_retry_after_uses_exponential_backoff(self):
+        result, error, urlopen, sleep = self._embed(
+            [http_error(429), http_error(429), GOOD], backoff_base_seconds=2.0
+        )
+        self.assertEqual(result, [0.1, 0.2, 0.3])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2.0, 4.0])
+
+    def test_read_timeout_is_retried(self):
+        result, error, urlopen, sleep = self._embed([TimeoutError("timed out"), GOOD])
+        self.assertEqual(result, [0.1, 0.2, 0.3])
+        self.assertEqual(urlopen.call_count, 2)
+
+    def test_client_errors_other_than_429_are_not_retried(self):
+        result, error, urlopen, sleep = self._embed([http_error(400)])
+        self.assertIsInstance(error, urllib.error.HTTPError)
+        self.assertEqual(error.code, 400)
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_server_errors_are_not_retried_either(self):
+        # same policy as audio_synth/narrate: only 429 and timeouts are known-transient
+        result, error, urlopen, sleep = self._embed([http_error(503)])
+        self.assertEqual(error.code, 503)
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_gives_up_after_max_attempts_and_raises_the_last_429(self):
+        result, error, urlopen, sleep = self._embed([http_error(429)] * 4, max_attempts=4)
+        self.assertIsNone(result)
+        self.assertEqual(error.code, 429)
+        self.assertEqual(urlopen.call_count, 4)
+        self.assertEqual(sleep.call_count, 3)
+
+    def test_malformed_success_body_is_not_retried(self):
+        result, error, urlopen, sleep = self._embed([FakeResponse({"unexpected": True})])
+        self.assertIsInstance(error, KeyError)
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_default_attempt_budget_is_small_and_bounded(self):
+        result, error, urlopen, sleep = self._embed([http_error(429)] * 20)
+        self.assertEqual(urlopen.call_count, 4)
 
 
 if __name__ == "__main__":

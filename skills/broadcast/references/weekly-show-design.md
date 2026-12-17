@@ -31,10 +31,10 @@ A daily text archive plus a weekly two-host audio show built from it. This file 
 
 ## Unverified
 
-- The Crossref retraction field. The classifier reads `update-to`, which as far as I understand belongs on the retraction notice, not the retracted paper (`updated-by`). Not checked against a live response.
+- Crossref update types other than `retraction` and `correction` (see mcp/evidence-pinning/README.md). The retraction field itself was wrong in the first version and is fixed against a live response.
 - Live TTS behavior for the weekly script, and real speaking pace.
 - Whether `check_source_decay` is wired to anything (nothing in the Python pipeline calls it).
-- Live ingest from every source, from an environment with open egress.
+- Live ingest: on 2026-12-17, 10 of 11 sources returned items from a GitHub runner (95 items at 3 per query source; 95 embedding calls, one of which got HTTP 429 before embeddings gained retries). `regulations_gov` returned HTTP 400; the likely cause is the run's `--max-results-per-source 3` being sent as the API's page size, but that is untested.
 
 ## Parked, with the trigger that would justify building it
 

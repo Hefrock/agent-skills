@@ -15,31 +15,56 @@ export interface DecayCheckResult {
 
 // ── Crossref (DOI) ───────────────────────────────────────────────────────────
 //
-// Classifies a Crossref `GET /works/{doi}` JSON response using the CrossMark
-// `update-to` field, which Crossref's documented CrossMark schema uses for
-// post-publication updates (type values include "retraction", "correction",
-// "erratum", "clarification", "addendum", "removal", "partial_retraction").
-// NOTE: this has been implemented from Crossref's published CrossMark schema,
-// not verified against a live retracted-DOI response — if it misses a real
-// retraction notice, check the actual JSON shape crossref returns for
-// `message.update-to` and `message.relation` before trusting this blindly.
+// Classifies a Crossref `GET /works/{doi}` JSON response.
+//
+// The signal lives in `message["updated-by"]`: updates made to THIS work by
+// other records (retraction notices, corrections, expressions of concern).
+// Confirmed against a live response for a known-retracted paper (Wakefield
+// et al. 1998, 10.1016/S0140-6736(97)11096-0, run on GitHub Actions
+// 2026-12-17): its retraction is an `updated-by` entry of type "retraction"
+// with source "retraction-watch"; `update-to` is absent. The first version of
+// this classifier read `update-to` (from the CrossMark docs) and reported that
+// paper as active.
+//
+// `update-to` is deliberately NOT read: it lists what this work updates in
+// OTHER works, so a retraction notice carries `update-to: retraction` pointing
+// at the paper it retracts, and reading it would mark the notice itself
+// retracted.
+//
+// The type vocabulary below is the part not yet seen live beyond "retraction"
+// and "correction"; the other values come from Crossref's documented update
+// types, so an unrecognized type is left as active rather than guessed at.
+const RETRACTION_TYPES = new Set(["retraction", "removal", "partial_retraction", "withdrawal"]);
+const UPDATE_TYPES = new Set([
+  "correction", "erratum", "corrigendum", "clarification", "addendum", "expression_of_concern", "new_edition",
+]);
+
+function describeUpdate(entry: Record<string, unknown>): string {
+  const source = typeof entry.source === "string" ? `, ${entry.source}` : "";
+  const updated = entry.updated as { "date-time"?: unknown } | undefined;
+  const when = typeof updated?.["date-time"] === "string" ? `, ${updated["date-time"].slice(0, 10)}` : "";
+  return `Crossref updated-by: ${String(entry.type)}${source}${when}`;
+}
+
 export function classifyCrossrefWork(json: unknown): DecayCheckResult {
   const message = (json as { message?: Record<string, unknown> })?.message;
   if (!message) {
     return { status: "unreachable", detail: "Crossref response had no `message` field" };
   }
 
-  const updates = Array.isArray(message["update-to"]) ? (message["update-to"] as Array<Record<string, unknown>>) : [];
-  const retractionTypes = new Set(["retraction", "removal", "partial_retraction"]);
-  const correctionTypes = new Set(["correction", "erratum", "clarification", "addendum", "new_edition"]);
+  const updatedBy = Array.isArray(message["updated-by"])
+    ? (message["updated-by"] as unknown[]).filter(
+        (u): u is Record<string, unknown> => typeof u === "object" && u !== null && typeof (u as { type?: unknown }).type === "string"
+      )
+    : [];
 
-  const retraction = updates.find((u) => retractionTypes.has(String(u.type)));
+  const retraction = updatedBy.find((u) => RETRACTION_TYPES.has(String(u.type)));
   if (retraction) {
-    return { status: "retracted", detail: `Crossref update-to: ${String(retraction.type)}` };
+    return { status: "retracted", detail: describeUpdate(retraction) };
   }
-  const correction = updates.find((u) => correctionTypes.has(String(u.type)));
-  if (correction) {
-    return { status: "updated", detail: `Crossref update-to: ${String(correction.type)}` };
+  const update = updatedBy.find((u) => UPDATE_TYPES.has(String(u.type)));
+  if (update) {
+    return { status: "updated", detail: describeUpdate(update) };
   }
 
   // Secondary signal: an explicit relation asserting this work was retracted.
@@ -48,7 +73,7 @@ export function classifyCrossrefWork(json: unknown): DecayCheckResult {
     return { status: "retracted", detail: "Crossref relation: is-retracted-by" };
   }
 
-  return { status: "active", detail: "No update-to or is-retracted-by relation found" };
+  return { status: "active", detail: "No retraction or update found in updated-by or relation" };
 }
 
 // ── PubMed (PMID) ────────────────────────────────────────────────────────────

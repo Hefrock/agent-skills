@@ -104,16 +104,18 @@ Consistent with this repo's git-diffable-plain-files preference elsewhere
 
 ## Known limitations
 
-- **Crossref retraction detection is unverified against a live retracted DOI.** The
-  classifier reads Crossref's documented CrossMark `update-to` schema, but hasn't been
-  checked against a real retracted-paper response. Verify before trusting it in
-  production — see the caveat in `src/decay.ts`. Attempted from a Claude Code cloud
-  session on 2026-09-25 using a known-retracted DOI (Wakefield et al. 1998,
-  `10.1016/S0140-6736(97)11096-0`, retracted 2010) — blocked by that session's own
-  egress policy (`api.crossref.org` not allowlisted; the proxy returned a 403 policy
-  denial, not a DNS/timeout failure, so this was an environment restriction, not
-  evidence the endpoint or classifier is broken). Still open: run this from an
-  environment with `api.crossref.org` egress allowed.
+- **Crossref retraction detection is verified for one paper and one type.** The
+  classifier reads `message["updated-by"]` (updates made to this work by other records).
+  A live response for a known-retracted paper (Wakefield et al. 1998,
+  `10.1016/S0140-6736(97)11096-0`, retracted 2010), fetched from a GitHub Actions run on
+  2026-12-17, lists the retraction there (source `retraction-watch`) and has no `update-to`.
+  The first version read `update-to` from the CrossMark docs and reported that paper as
+  active, so a retracted DOI would have passed every check; that shipped unnoticed
+  because the fixtures encoded the same wrong field. `update-to` is deliberately not read:
+  it lists what a work updates in other works, so a retraction notice would be marked
+  retracted. Types other than `retraction` and `correction` (removal, withdrawal,
+  expression_of_concern, ...) come from Crossref's documented vocabulary and have not been
+  seen live; an unrecognized type is treated as active rather than guessed at.
 - **PubMed XML parsing is regex-based, not a real XML parser** (no XML dependency in
   this repo yet). Works for PubMed's typical flat tag structure; would miss a
   namespaced or attribute-heavy variant of the same fields.
