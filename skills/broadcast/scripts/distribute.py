@@ -55,6 +55,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 import wave
 import xml.etree.ElementTree as ET
@@ -67,6 +68,7 @@ import qa_gate  # noqa: E402
 
 DEFAULT_LANGUAGE = "en-us"
 DEFAULT_AUDIO_MIME_TYPE = "audio/wav"
+AUDIO_MIME_TYPES = {".wav": "audio/wav", ".mp3": "audio/mpeg"}
 DEFAULT_ITUNES_CATEGORY = "Technology"
 DEFAULT_ITUNES_EXPLICIT = "false"
 DEFAULT_ITUNES_TYPE = "episodic"
@@ -85,6 +87,25 @@ def _format_itunes_duration(seconds: float) -> str:
 def _wav_duration_seconds(wav_path: str) -> float:
     with wave.open(wav_path, "rb") as wf:
         return wf.getnframes() / wf.getframerate()
+
+
+def _audio_duration_seconds(path: str) -> float | None:
+    """WAV is measured with the stdlib wave module. Anything else (the edge
+    voice backend's MP3) is measured with ffprobe when it is installed;
+    without it the duration is unknown (None), and itunes:duration is simply
+    omitted for that episode."""
+    if path.lower().endswith(".wav"):
+        return _wav_duration_seconds(path)
+    if shutil.which("ffprobe") is None:
+        return None
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+        capture_output=True, text=True, check=False,
+    )
+    try:
+        return float(proc.stdout.strip()) if proc.returncode == 0 else None
+    except ValueError:
+        return None
 
 
 def _rfc822_date(iso_date: str) -> str:
@@ -260,11 +281,31 @@ updated: {script['run_date']}
 
 # ── CLI driver — the one place in this module that touches disk ─────────
 
-def publish_episode(data_dir: str, run_date: str, publish_dir: str, base_url: str, feed_config: dict) -> dict:
+def publish_episode(
+    data_dir: str,
+    run_date: str,
+    publish_dir: str,
+    base_url: str,
+    feed_config: dict,
+    audio_file: str = "episode.wav",
+    audio_url: str | None = None,
+    duration_seconds: float | None = None,
+    vault_notes_dir: str | None = None,
+) -> dict:
     """Reads orchestrate.py's output for one already-run episode
-    (data_dir/episodes/run_date/{script.json,episode.wav}) and writes
-    publish_dir/episodes/<run_date>.wav, publish_dir/feed.xml, and
-    publish_dir/vault_notes/<run_date>.md.
+    (data_dir/episodes/run_date/{script.json,<audio_file>}) and writes
+    publish_dir/feed.xml, publish_dir/feed-episodes.json and a vault note.
+
+    By default (audio_url None) the audio is copied to
+    publish_dir/episodes/<run_date><ext> and served from base_url, as before.
+    When audio_url is given, the audio is hosted elsewhere (the podcast's
+    GitHub Release assets): nothing is copied, and the enclosure points at
+    audio_url with the local file's real size. audio_file picks the file
+    ("episode.mp3" for the edge voice backend); the enclosure type follows
+    its extension. duration_seconds, when given, is used as is; otherwise it
+    is measured (_audio_duration_seconds). vault_notes_dir defaults to
+    publish_dir/vault_notes; pass a directory outside the public folder to
+    keep the Obsidian note off the website.
 
     feed-episodes.json (a JSON array of every previously-published
     episode's build_episode_metadata() dict) is this function's own
@@ -279,19 +320,27 @@ def publish_episode(data_dir: str, run_date: str, publish_dir: str, base_url: st
     episode_dir = os.path.join(data_dir, "episodes", run_date)
     with open(os.path.join(episode_dir, "script.json"), "r", encoding="utf-8") as f:
         script = json.load(f)
-    source_wav_path = os.path.join(episode_dir, "episode.wav")
+    source_audio_path = os.path.join(episode_dir, audio_file)
+    extension = os.path.splitext(audio_file)[1].lower()
+    mime_type = AUDIO_MIME_TYPES.get(extension, DEFAULT_AUDIO_MIME_TYPE)
 
-    audio_filename = f"{run_date}.wav"
-    episodes_dir = os.path.join(publish_dir, "episodes")
-    os.makedirs(episodes_dir, exist_ok=True)
-    dest_wav_path = os.path.join(episodes_dir, audio_filename)
-    shutil.copy2(source_wav_path, dest_wav_path)
+    if audio_url is None:
+        audio_filename = f"{run_date}{extension}"
+        episodes_dir = os.path.join(publish_dir, "episodes")
+        os.makedirs(episodes_dir, exist_ok=True)
+        audio_path = os.path.join(episodes_dir, audio_filename)
+        shutil.copy2(source_audio_path, audio_path)
+        audio_url = f"{base_url.rstrip('/')}/episodes/{audio_filename}"
+    else:
+        audio_path = source_audio_path
 
-    audio_url = f"{base_url.rstrip('/')}/episodes/{audio_filename}"
+    if duration_seconds is None:
+        duration_seconds = _audio_duration_seconds(audio_path)
     episode_metadata = build_episode_metadata(
-        script, os.path.getsize(dest_wav_path), audio_url, duration_seconds=_wav_duration_seconds(dest_wav_path),
+        script, os.path.getsize(audio_path), audio_url, mime_type=mime_type, duration_seconds=duration_seconds,
     )
 
+    os.makedirs(publish_dir, exist_ok=True)
     index_path = os.path.join(publish_dir, "feed-episodes.json")
     existing = []
     if os.path.exists(index_path):
@@ -305,14 +354,14 @@ def publish_episode(data_dir: str, run_date: str, publish_dir: str, base_url: st
     with open(feed_path, "w", encoding="utf-8") as f:
         f.write(build_feed_xml(existing, feed_config))
 
-    vault_notes_dir = os.path.join(publish_dir, "vault_notes")
+    vault_notes_dir = vault_notes_dir or os.path.join(publish_dir, "vault_notes")
     os.makedirs(vault_notes_dir, exist_ok=True)
     vault_note_path = os.path.join(vault_notes_dir, f"{run_date}.md")
     with open(vault_note_path, "w", encoding="utf-8") as f:
         f.write(build_vault_note(script, episode_metadata))
 
     return {
-        "audio_path": dest_wav_path,
+        "audio_path": audio_path,
         "feed_path": feed_path,
         "vault_note_path": vault_note_path,
         "episode_metadata": episode_metadata,
@@ -340,6 +389,10 @@ def main() -> int:
     )
     parser.add_argument("--itunes-owner-name", help="<itunes:owner> is only emitted when both --itunes-owner-name and --itunes-owner-email are given.")
     parser.add_argument("--itunes-owner-email", help="See --itunes-owner-name.")
+    parser.add_argument("--audio-file", default="episode.wav", help="Audio file in the episode directory to publish (episode.mp3 for --voice-backend edge). Default: %(default)s.")
+    parser.add_argument("--audio-url", help="Public URL the audio is already hosted at (for example a GitHub Release asset). When set, the audio is not copied into --publish-dir.")
+    parser.add_argument("--duration-seconds", type=float, help="Episode duration for itunes:duration. Default: measured (wave for WAV, ffprobe for MP3 when installed).")
+    parser.add_argument("--vault-notes-dir", help="Where the Obsidian vault note goes. Default: <publish-dir>/vault_notes, which is public if publish-dir is served.")
     args = parser.parse_args()
 
     feed_config = {
@@ -348,7 +401,11 @@ def main() -> int:
         "itunes_type": args.itunes_type, "itunes_author": args.itunes_author, "itunes_subtitle": args.itunes_subtitle,
         "itunes_image_url": args.itunes_image_url, "itunes_owner_name": args.itunes_owner_name, "itunes_owner_email": args.itunes_owner_email,
     }
-    result = publish_episode(args.data_dir, args.date, args.publish_dir, args.base_url, feed_config)
+    result = publish_episode(
+        args.data_dir, args.date, args.publish_dir, args.base_url, feed_config,
+        audio_file=args.audio_file, audio_url=args.audio_url, duration_seconds=args.duration_seconds,
+        vault_notes_dir=args.vault_notes_dir,
+    )
     print(json.dumps(result, indent=2))
     return 0
 
