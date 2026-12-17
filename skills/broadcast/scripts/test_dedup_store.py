@@ -351,9 +351,16 @@ class EmbedTextRetry(unittest.TestCase):
         self.assertIsInstance(error, KeyError)
         self.assertEqual(urlopen.call_count, 1)
 
-    def test_default_attempt_budget_is_small_and_bounded(self):
+    def test_default_attempt_budget_is_bounded(self):
         result, error, urlopen, sleep = self._embed([http_error(429)] * 20)
-        self.assertEqual(urlopen.call_count, 4)
+        self.assertEqual(urlopen.call_count, 5)
+
+    def test_default_backoff_waits_long_enough_to_clear_a_per_minute_window(self):
+        # A live run (2026-12-17) lost 2 of 115 embeddings to 429s that outlasted
+        # 4 attempts with 2/4/8 s waits. The defaults now wait 5/10/20/40 s (75 s).
+        result, error, urlopen, sleep = self._embed([http_error(429)] * 4 + [GOOD])
+        self.assertEqual(result, [0.1, 0.2, 0.3])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [5.0, 10.0, 20.0, 40.0])
 
 
 if __name__ == "__main__":

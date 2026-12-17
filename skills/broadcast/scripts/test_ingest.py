@@ -12,8 +12,11 @@ Stdlib only (unittest). Run: python test_ingest.py
 """
 
 import importlib.util
+import json
 import os
 import unittest
+import urllib.parse
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "ingest.py")
@@ -1001,6 +1004,64 @@ class ParseFdaMaudeJson(unittest.TestCase):
         items = ingest.parse_fda_maude_json(FDA_MAUDE_FIXTURE_STRING_EVENT_TYPE)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["title"], "DREAM BAND/ OXI BAND ENSO SLEEP PPG — Other")
+
+
+class FetchRegulationsGovPageSize(unittest.TestCase):
+    """A live run (2026-12-17) with --max-results-per-source 3 got HTTP 400 from
+    regulations.gov, and the same source succeeded with 10. The request sent
+    page[size]=max_results verbatim, and the API's page size has a minimum of
+    5 (inferred from that pair of runs, not read from the docs). Clamp the
+    requested page size and trim the result back to what the caller asked for."""
+
+    @staticmethod
+    def _payload(n):
+        records = []
+        for k in range(n):
+            record = json.loads(json.dumps(REGULATIONS_GOV_FIXTURE["data"][0]))
+            record["id"] = f"FDA-2026-N-10100-{k:04d}"
+            records.append(record)
+        return {"data": records}
+
+    def _fetch(self, max_results, available=8):
+        body = json.dumps(self._payload(available)).encode("utf-8")
+
+        class Resp:
+            def __enter__(self_inner):
+                return self_inner
+
+            def __exit__(self_inner, *exc):
+                return False
+
+            def read(self_inner):
+                return body
+
+        with mock.patch.object(ingest.urllib.request, "urlopen", return_value=Resp()) as urlopen:
+            items = ingest.fetch_regulations_gov("clinical decision support", max_results=max_results)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(urlopen.call_args.args[0].full_url).query)
+        return items, int(query["page[size]"][0])
+
+    def test_small_request_is_raised_to_the_api_minimum_and_trimmed_back(self):
+        items, page_size = self._fetch(3)
+        self.assertEqual(page_size, 5)
+        self.assertEqual(len(items), 3)
+
+    def test_request_of_exactly_the_minimum_is_unchanged(self):
+        items, page_size = self._fetch(5)
+        self.assertEqual(page_size, 5)
+        self.assertEqual(len(items), 5)
+
+    def test_request_above_the_minimum_is_sent_as_is_and_not_trimmed(self):
+        items, page_size = self._fetch(7)
+        self.assertEqual(page_size, 7)
+        self.assertEqual(len(items), 7)
+
+    def test_request_above_the_api_maximum_is_capped(self):
+        items, page_size = self._fetch(1000)
+        self.assertEqual(page_size, 250)
+
+    def test_fewer_records_than_requested_are_all_returned(self):
+        items, page_size = self._fetch(3, available=2)
+        self.assertEqual(len(items), 2)
 
 
 class ParseRegulationsGovJson(unittest.TestCase):

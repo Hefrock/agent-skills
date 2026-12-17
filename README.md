@@ -124,7 +124,7 @@ agent-skills/
 ├── docs/
 │   └── stalled-work-tracking.md # how the blocked-human / dated-followup convention works
 ├── skills/                     # one folder per skill; the one exception is the executive-office/ section folder
-│   ├── broadcast/              # daily healthcare AI audio briefing pipeline — scripts/orchestrate.py, 688-test suite
+│   ├── broadcast/              # daily healthcare AI audio briefing pipeline — scripts/orchestrate.py, 700-test suite
 │   ├── agent-eval/              # rubric-based evals, LLM-as-judge, regression test sets
 │   ├── agent-redteam/           # adversarial case generation, pairs with agent-eval
 │   ├── deid-reid-harness/       # clinical de-id/re-id eval — scripts, refs, 76-test suite

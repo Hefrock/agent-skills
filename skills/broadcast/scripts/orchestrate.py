@@ -65,6 +65,12 @@ DEFAULT_MAX_RESULTS_PER_SOURCE = 10
 # has to assume that quota is lower than it looks from a single
 # successful call, not higher.
 DEFAULT_SYNTH_DELAY_SECONDS = 6.0
+# Pause between embedding calls. A live run (2026-12-17) made 115 sequential
+# embedding calls in about 70 s and lost 2 of them to 429s even after retries,
+# which fits a per-minute request cap. 0.7 s keeps a run near 85 calls a
+# minute; the key's real limit is unmeasured, so treat this as a working
+# default (--embed-delay-seconds 0 turns it off).
+DEFAULT_EMBED_DELAY_SECONDS = 0.7
 
 
 def _fetch_for_source(source: dict, max_results: int) -> list[dict]:
@@ -131,7 +137,7 @@ def ingest_all(registry: dict, max_results_per_source: int = DEFAULT_MAX_RESULTS
     return {"items": items, "failed": failed}
 
 
-def embed_items(items: list[dict], api_key: str, embed_fn=dedup_store.embed_text) -> dict:
+def embed_items(items: list[dict], api_key: str, embed_fn=dedup_store.embed_text, delay_seconds: float = 0.0) -> dict:
     """Computes one embedding per item via embed_fn (defaults to the real
     dedup_store.embed_text; tests inject a fake). Same batch-resilience
     policy as ingest_all: one item's embedding failure drops that item
@@ -140,11 +146,18 @@ def embed_items(items: list[dict], api_key: str, embed_fn=dedup_store.embed_text
     same length and order — and records it into failed instead of
     aborting the whole batch.
 
+    delay_seconds pauses between calls (never before the first or after the
+    last), counting a failed call too: it still used a slot in the
+    provider's rate window. Default 0.0 so tests and callers that inject a
+    fake embed_fn are not slowed; the CLI default is DEFAULT_EMBED_DELAY_SECONDS.
+
     Returns {"items": [...], "embeddings": [...], "failed": [{"item", "error"}, ...]}."""
     ok_items = []
     embeddings = []
     failed = []
-    for item in items:
+    for index, item in enumerate(items):
+        if index and delay_seconds > 0:
+            time.sleep(delay_seconds)
         try:
             embeddings.append(embed_fn(f"{item['title']} {item['summary']}", api_key))
             ok_items.append(item)
@@ -177,6 +190,7 @@ def run_episode(
     top_three_count: int = rank.DEFAULT_TOP_THREE_COUNT,
     quick_hits_count: int = rank.DEFAULT_QUICK_HITS_COUNT,
     text_only: bool = False,
+    embed_delay_seconds: float = 0.0,
 ) -> dict:
     """The full pipeline for one day's episode, wired end to end: ingest
     -> embed -> rank -> pin evidence -> generate script -> narrate (best-
@@ -337,6 +351,9 @@ def run_episode(
     pass against Gemini TTS's free-tier rate limit — a smaller episode is
     the free lever to pull before reaching for paid quota.
 
+    embed_delay_seconds (default 0.0 here — see DEFAULT_EMBED_DELAY_SECONDS
+    for why the CLI default is 0.7): pause between embedding calls.
+
     text_only (default False): produce the day's text archive and stop —
     no narration and no audio synthesis, so the only Gemini calls are the
     per-item embeddings. Ingest, ranking, evidence pinning, script
@@ -371,7 +388,7 @@ def run_episode(
             "synth_calls_estimate_max": 0 if text_only else max_selected_stories + 4,
         }
 
-    embed_result = embed_items(ingest_result["items"], api_key, embed_fn)
+    embed_result = embed_items(ingest_result["items"], api_key, embed_fn, delay_seconds=embed_delay_seconds)
 
     rank_result = rank.rank_stories(
         embed_result["items"], embed_result["embeddings"], registry, store, current_date=run_date,
@@ -515,6 +532,10 @@ def main() -> int:
         help="Pause between synthesize_text() calls, to stay under Gemini TTS's real rate limit (confirmed live: a tight sequential loop with no delay hit HTTP 429s and read timeouts).",
     )
     parser.add_argument(
+        "--embed-delay-seconds", type=float, default=DEFAULT_EMBED_DELAY_SECONDS,
+        help="Pause between embedding calls, to stay under Gemini's per-minute request cap (a live run of 115 sequential calls lost 2 to 429s even with retries). 0 turns pacing off.",
+    )
+    parser.add_argument(
         "--no-narration", dest="enable_narration", action="store_false",
         help="Skip narrate.py entirely and ship the mechanical script_gen.py text as-is (e.g. for a cost-conscious run, or if the narration API is known to be down). Default: narration is enabled.",
     )
@@ -600,7 +621,7 @@ def main() -> int:
             normalize_audio=args.normalize_audio, inter_segment_silence_ms=args.inter_segment_silence_ms,
             synth_cache_dir=synth_cache_dir,
             top_three_count=args.top_three_count, quick_hits_count=args.quick_hits_count,
-            host_style=args.host_style, text_only=args.text_only,
+            host_style=args.host_style, text_only=args.text_only, embed_delay_seconds=args.embed_delay_seconds,
         )
 
     dedup_store.save_store(result["store"], store_path)

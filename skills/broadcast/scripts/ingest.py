@@ -623,13 +623,22 @@ def parse_regulations_gov_json(payload: dict) -> list[dict]:
     return items
 
 
+# The API rejects a page size below 5 with HTTP 400 (a live run on 2026-12-17
+# with --max-results-per-source 3 got a 400, and the same source succeeded
+# with 10; the minimum is inferred from that pair of runs, not read from the
+# docs) and documents a maximum of 250.
+REGULATIONS_GOV_MIN_PAGE_SIZE = 5
+REGULATIONS_GOV_MAX_PAGE_SIZE = 250
+
+
 def fetch_regulations_gov(query: str, days: int = 30, max_results: int = 20, api_key: str | None = None) -> list[dict]:
     since = (date.today() - timedelta(days=days)).isoformat()
+    page_size = min(max(max_results, REGULATIONS_GOV_MIN_PAGE_SIZE), REGULATIONS_GOV_MAX_PAGE_SIZE)
     params = {
         "filter[searchTerm]": query,
         "filter[postedDate][ge]": since,
         "sort": "-postedDate",
-        "page[size]": str(max_results),
+        "page[size]": str(page_size),
     }
     url = f"https://api.regulations.gov/v4/documents?{urllib.parse.urlencode(params)}"
     # DEMO_KEY (10 req/hr, no registration) confirmed live to work — see
@@ -638,7 +647,8 @@ def fetch_regulations_gov(query: str, days: int = 30, max_results: int = 20, api
     request = urllib.request.Request(url, headers={"X-Api-Key": api_key or "DEMO_KEY"})
     with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_S) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
-    return parse_regulations_gov_json(payload)
+    # honor the caller's cap even when the page size had to be raised to the minimum
+    return parse_regulations_gov_json(payload)[:min(max_results, REGULATIONS_GOV_MAX_PAGE_SIZE)]
 
 
 # ── FDA MAUDE (device adverse events) ──────────────────────────────────────

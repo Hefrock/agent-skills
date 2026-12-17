@@ -238,8 +238,8 @@ def embed_text(
     api_key: str,
     model: str = "gemini-embedding-001",
     timeout: float = 15.0,
-    max_attempts: int = 4,
-    backoff_base_seconds: float = 2.0,
+    max_attempts: int = 5,
+    backoff_base_seconds: float = 5.0,
 ) -> list[float]:
     """Call the Gemini API's embedContent endpoint. The one function in this
     module that touches the network — kept separate so everything above can
@@ -252,9 +252,13 @@ def embed_text(
     times, honoring the server's Retry-After when it sends one, via the same
     gemini_retry policy narration and TTS use. Added after a live run
     (2026-12-17, 95 embeddings in about 36 seconds) got one 429 and, with a
-    single attempt, lost that story from the day's ranking. Retries are not
-    counted in orchestrate's call_counts, so those remain a lower bound on
-    quota used."""
+    single attempt, lost that story from the day's ranking. A second live run
+    (115 embeddings) still lost 2 to 429s that outlasted 4 attempts with
+    2/4/8 s waits, which looks like a per-minute window, so the defaults now
+    wait 5/10/20/40 s (75 s) before giving up; orchestrate also paces the
+    calls so the window is rarely hit at all. Retries are not counted in
+    orchestrate's call_counts, so those remain a lower bound on quota
+    used."""""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent?key={api_key}"
     payload = json.dumps({"content": {"parts": [{"text": text}]}}).encode("utf-8")
     for attempt in range(max_attempts):
