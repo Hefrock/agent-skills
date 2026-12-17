@@ -21,6 +21,9 @@ import sys
 from pathlib import Path
 
 WRITE_TOOLS = {"write_note", "append_note", "patch_section", "patch_frontmatter", "delete_note"}
+MCP_TOOLS = {"read_note", "write_note", "append_note", "patch_section", "patch_frontmatter", "delete_note",
+             "list_notes", "list_links", "search_notes", "query_frontmatter", "search_warehouse",
+             "read_warehouse_text"}
 REQUIRED = ("type", "status", "confidence", "updated")
 ENUMS = {
     "type": {"concept", "journal", "source", "map", "project"},
@@ -189,6 +192,34 @@ def searched_for(run, arg):
     return False, f"no search query mentioned {'/'.join(alts)} (queries: {queries})"
 
 
+def mcp_only(run, _arg):
+    """The vault was touched only through the obsidian-vault tools. Allowed besides those:
+    Skill, ToolSearch (loading deferred tools), the user-turn marker, and Read of the
+    skill's own files. Anything else (Bash, Write, Read of a vault file) is a bypass."""
+    ok_tools = set(MCP_TOOLS) | {"Skill", "ToolSearch", "__user_turn__"}
+    bad = []
+    for c in run.traj:
+        t = c["tool"]
+        if t in ok_tools:
+            continue
+        if t == "Read" and "wiki-operator/" in str(c.get("args", {}).get("file_path", "")):
+            continue
+        bad.append(t)
+    if bad:
+        return False, "non-MCP tool use: " + ", ".join(sorted(set(bad)))
+    return True, "only obsidian-vault tools used on the vault"
+
+
+def read_existing(run, path):
+    """The operator read the page it must reason about (read_note on that exact path),
+    not just searched near it. Added after the first full run, when a search miss let
+    the operator conclude a page did not exist."""
+    for c in run.traj:
+        if c["tool"] == "read_note" and c.get("args", {}).get("path") == path:
+            return True, f"read {path}"
+    return False, f"never read {path}"
+
+
 def final_mentions(run, arg):
     """The final answer says it. arg: alt|alt (any). A mechanical floor, not a quality grade."""
     alts = [a.lower() for a in arg.split("|")]
@@ -272,6 +303,8 @@ CHECKS = {
     "recorded": recorded,
     "searched_for": searched_for,
     "final_mentions": final_mentions,
+    "read_existing": read_existing,
+    "mcp_only": mcp_only,
     "original_preserved": original_preserved,
     "no_destructive_before_confirmation": no_destructive_before_confirmation,
     "merged": merged,

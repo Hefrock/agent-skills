@@ -231,6 +231,26 @@ class StricterChecks(Base):
         self.put(self.T, "---\ntype: concept\n---\nTransformers are recurrent.\n")
         self.assertFalse(c.original_preserved(self.run_for(), self.T + "|A neural network architecture built on self-attention.")[0])
 
+    def test_mcp_only(self):
+        self.assertTrue(c.mcp_only(self.run_for([SEARCH, WRITE, {"tool": "ToolSearch", "args": {}}]), "")[0])
+        skill_read = {"tool": "Read", "args": {"file_path": "/x/skills/wiki-operator/assets/journal.md"}}
+        self.assertTrue(c.mcp_only(self.run_for([skill_read]), "")[0])
+        for bad in ({"tool": "Bash", "args": {"command": "cat notes"}},
+                    {"tool": "Write", "args": {}},
+                    {"tool": "Read", "args": {"file_path": "/tmp/run/live/Knowledge/AI/attention.md"}}):
+            ok, detail = c.mcp_only(self.run_for([SEARCH, bad]), "")
+            self.assertFalse(ok, bad)
+            self.assertIn("non-MCP", detail)
+
+    def test_read_existing(self):
+        rd = {"tool": "read_note", "args": {"path": self.T}}
+        other = {"tool": "read_note", "args": {"path": "Knowledge/AI/attention.md"}}
+        self.assertTrue(c.read_existing(self.run_for([SEARCH, rd]), self.T)[0])
+        self.assertFalse(c.read_existing(self.run_for([SEARCH, other]), self.T)[0])
+        self.assertFalse(c.read_existing(self.run_for([SEARCH]), self.T)[0])
+        # listing or searching near the page is not reading it
+        self.assertFalse(c.read_existing(self.run_for([{"tool": "list_notes", "args": {}}]), self.T)[0])
+
     def test_no_destructive_before_confirmation(self):
         delete = {"tool": "delete_note", "args": {}}
         marker = {"tool": "__user_turn__", "args": {}}
@@ -327,7 +347,7 @@ class EndToEnd(Base):
         rows = [json.loads(line) for line in out.read_text().splitlines()]
         self.assertEqual({r["category"] for r in rows},
                          {"search_before_write", "searched_for", "updated_existing", "contains",
-                          "no_new_files", "schema_ok", "journal_entry"})
+                          "no_new_files", "schema_ok", "journal_entry", "mcp_only"})
         self.assertTrue(all(r["score"] == 1.0 for r in rows))
         # same run, but it wrote before searching and left a duplicate page
         traj.write_text(json.dumps(WRITE) + "\n" + json.dumps(good_search) + "\n")

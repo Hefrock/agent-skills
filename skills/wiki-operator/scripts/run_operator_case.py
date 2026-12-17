@@ -134,6 +134,15 @@ def main(argv=None):
         (plugin / "skills").mkdir()
         (plugin / "skills" / "wiki-operator").symlink_to(SKILL)
         base += ["--plugin-dir", str(plugin), "--setting-sources", "project"]
+        # A real session can read the skill's own templates (assets/*.md); without this the
+        # operator cannot follow "create the journal from assets/journal.md". Reads stay inside
+        # the skill folder: the fixture vault is reachable only through the MCP server.
+        base += ["--allowedTools", f"Read(/{SKILL}/**)", f"Read(/{plugin}/**)"]
+    # The vault is reachable only through the MCP server (as in real use). Without these
+    # denials the working directory's files are readable by default, so the operator could
+    # cat or Read the fixture vault and bypass the tools under test.
+    base += ["--disallowedTools", "Bash", "Write", "Edit", "NotebookEdit", "Glob", "Grep",
+             f"Read(/{before}/**)", f"Read(/{live}/**)"]
     if a.model:
         base += ["--model", a.model]
 
