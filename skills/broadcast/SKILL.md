@@ -39,6 +39,7 @@ python ${CLAUDE_SKILL_DIR}/scripts/orchestrate.py --data-dir ~/.broadcast-data \
   [--text-only]                          # archive only: no narration, no TTS (embeddings are the only Gemini calls) — see below
   [--embed-delay-seconds N]            # default: 0.7 — pause between embedding calls; 0 turns pacing off
   [--voice-backend gemini|edge]         # default: gemini — see below
+  [--show-name NAME]                    # default: Healthcare AI Briefing — spoken in intro/outro and part of each feed GUID; set before the first publish
 ```
 
 **`--text-only`** is the daily run in the daily-text / weekly-audio plan (`references/weekly-show-design.md`). It still ingests, ranks, pins evidence, builds the script and runs the QA gate, but skips narration and audio synthesis, so the only Gemini calls are one embedding per ingested item. Exit code is 0 when `qa_passed` is true (no audio is expected). `--dry-run --text-only` reports 0 narration and 0 TTS calls.
