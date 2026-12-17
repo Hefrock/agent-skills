@@ -14,7 +14,10 @@ name: broadcast live text-only check
 #      host voices? (One sentence each, no key needed; also reports whether
 #      ffmpeg/ffprobe are installed on the runner.) Results are written as
 #      workflow annotations as well as the run summary, because annotations can
-#      be read through the check-runs API and the summary page cannot.
+#      be read through the check-runs API and the summary page cannot. Every
+#      check above does the same: one annotation per result (notice when it is
+#      fine, warning or error when it is not), so a green run can be told apart
+#      from a run where a continue-on-error step quietly failed.
 #
 # Deliberately separate from broadcast-live-smoke-test.yml and
 # broadcast-scheduled.yml: both of those run a full episode (narration + TTS),
@@ -99,8 +102,10 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           REGULATIONS_GOV_API_KEY: ${{ secrets.REGULATIONS_GOV_API_KEY }}
         run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/out"
           python skills/broadcast/scripts/orchestrate.py --data-dir "$DATA_DIR/run" --text-only \
-            --max-results-per-source "$MAX_RESULTS"
+            --max-results-per-source "$MAX_RESULTS" 2>&1 | tee "$RUNNER_TEMP/out/text-only.log"
 
       - name: Crossref retraction classifier vs. a known-retracted paper
         id: crossref
@@ -111,14 +116,28 @@ jobs:
           import fs from "node:fs";
           import { classifyCrossrefWork } from "./mcp/evidence-pinning/dist/decay.js";
 
+          // Annotations are readable through the check-runs API; the summary page is not.
+          const esc = (s) => String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+          const annotate = (level, message) => console.log(`::${level} title=Crossref check::${esc(message)}`);
+          const summary = (lines) => fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+
           const doi = "10.1016/S0140-6736(97)11096-0"; // Wakefield et al. 1998, retracted 2010
-          const res = await fetch(`https://api.crossref.org/works/${encodeURIComponent(doi)}`, {
-            headers: { "User-Agent": "agent-skills-broadcast-live-check (github.com/Hefrock/agent-skills)" },
-          });
           const lines = ["## Crossref retraction check", ""];
+          let res;
+          try {
+            res = await fetch(`https://api.crossref.org/works/${encodeURIComponent(doi)}`, {
+              headers: { "User-Agent": "agent-skills-broadcast-live-check (github.com/Hefrock/agent-skills)" },
+            });
+          } catch (e) {
+            lines.push(`Fetch failed: ${e}`);
+            summary(lines);
+            annotate("error", `fetch failed: ${e}`);
+            process.exit(1);
+          }
           if (!res.ok) {
             lines.push(`Crossref returned HTTP ${res.status}; nothing to compare.`);
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+            summary(lines);
+            annotate("error", `Crossref returned HTTP ${res.status}; nothing to compare`);
             process.exit(1);
           }
           const json = await res.json();
@@ -137,9 +156,18 @@ jobs:
               ? "Classifier agrees with Crossref for this paper."
               : "**Classifier did NOT report this known-retracted paper as retracted.** Read the fields above before trusting check_source_decay.",
           );
-          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          summary(lines);
           fs.writeFileSync(`${process.env.RUNNER_TEMP}/out/crossref.json`, JSON.stringify({ doi, verdict, update_to: m["update-to"] ?? null, updated_by: m["updated-by"] ?? null, relation: m.relation ?? null }, null, 2));
-          if (verdict.status !== "retracted") process.exit(1);
+
+          const types = (v) => (Array.isArray(v) ? v.map((u) => u?.type ?? "?").join(",") || "empty" : "absent");
+          const relationKeys = Object.keys(m.relation ?? {}).join(",") || "none";
+          let detail = `classifier=${verdict.status} (${verdict.detail}); update-to types: ${types(m["update-to"])}; updated-by types: ${types(m["updated-by"])}; relation keys: ${relationKeys}`;
+          if (verdict.status !== "retracted") {
+            detail += `; raw updated-by: ${JSON.stringify(m["updated-by"] ?? null).slice(0, 400)}`;
+            annotate("error", detail);
+            process.exit(1);
+          }
+          annotate("notice", detail);
           JS
 
       - name: edge-tts voice check (one sentence per host voice)
@@ -206,23 +234,39 @@ jobs:
           python3 - <<'PY'
           import glob, json, os
 
+
+          # Annotations are readable through the check-runs API; the summary page is not.
+          def annotate(level, title, message):
+              escaped = str(message).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::{level} title={title}::{escaped}")
+
+
           out = []
           dry_path = os.path.join(os.environ["RUNNER_TEMP"], "out", "dry-run.json")
           if os.path.exists(dry_path):
               dry = json.load(open(dry_path))
+              failed = dry["ingest_failed"]
               out += ["## Dry run (live ingest)", "",
                       f"- Items ingested: **{dry['items_ingested']}**",
                       f"- Embedding calls a real run would make: **{dry['embed_calls_estimate']}**",
-                      f"- Sources that failed: **{len(dry['ingest_failed'])}**"]
-              out += [f"  - `{f['source_key']}`: {f['error']}" for f in dry["ingest_failed"]]
+                      f"- Sources that failed: **{len(failed)}**"]
+              out += [f"  - `{f['source_key']}`: {f['error']}" for f in failed]
               out.append("")
+              annotate("notice", "Dry run", f"items_ingested={dry['items_ingested']} embed_calls_estimate={dry['embed_calls_estimate']} sources_failed={len(failed)}")
+              if failed:
+                  annotate("warning", "Dry run failed sources", "; ".join(f"{f['source_key']}: {f['error'][:90]}" for f in failed))
+          else:
+              annotate("error", "Dry run", "no dry-run.json was produced")
 
           if os.environ["HAS_KEY"] != "true":
               out += ["## Text-only run", "", "Skipped: the repository secret `GEMINI_API_KEY` is not set. "
                       "Add it under Settings, Secrets and variables, Actions, then run this workflow again.", ""]
+              annotate("warning", "Text-only run", "skipped: the GEMINI_API_KEY repository secret is not set")
           else:
-              out += ["## Text-only run", "", f"Step outcome: **{os.environ['TEXTONLY_OUTCOME']}**", ""]
-              for path in sorted(glob.glob(os.path.join(os.environ["DATA_DIR"], "run", "episodes", "*", "report.json"))):
+              outcome = os.environ["TEXTONLY_OUTCOME"]
+              out += ["## Text-only run", "", f"Step outcome: **{outcome}**", ""]
+              reports = sorted(glob.glob(os.path.join(os.environ["DATA_DIR"], "run", "episodes", "*", "report.json")))
+              for path in reports:
                   r = json.load(open(path))
                   c = r["call_counts"]
                   out += [f"- QA passed: **{r['qa_passed']}**; archive entries: **{r['archive_entry_count']}**",
@@ -232,6 +276,24 @@ jobs:
                           "- Counts are logical calls, not HTTP attempts: retries are not included, so quota used is at least this.", ""]
                   if r["embed_failed"]:
                       out += ["Embedding failures (first 3):"] + [f"  - {f['error']}" for f in r["embed_failed"][:3]] + [""]
+                  annotate("notice", "Text-only run",
+                           f"step_outcome={outcome} qa_passed={r['qa_passed']} archive_entries={r['archive_entry_count']} "
+                           f"calls embed={c['embed']} narrate={c['narrate']} synth={c['synth']} cache_hits={c['synth_cache_hits']} "
+                           f"ingest_failures={len(r['ingest_failed'])} embed_failures={len(r['embed_failed'])} "
+                           f"pinned={r['pinned_count']} skipped_no_summary={r['pinned_skipped_no_summary_count']}")
+                  if not r["qa_passed"]:
+                      bad = [f"{ch['check']}: {ch['detail']}" for ch in r["qa_checks"] if not ch["passed"]]
+                      annotate("error", "Text-only QA failed", "; ".join(bad) or "qa_passed is false but no failed check was listed")
+                  if r["embed_failed"]:
+                      annotate("warning", "Embedding failures", "; ".join(f["error"][:150] for f in r["embed_failed"][:3]))
+              if outcome == "failure":
+                  log_path = os.path.join(os.environ["RUNNER_TEMP"], "out", "text-only.log")
+                  tail = ""
+                  if os.path.exists(log_path):
+                      tail = " | ".join(open(log_path, errors="replace").read().strip().splitlines()[-12:])[-1500:]
+                  annotate("error", "Text-only run failed", f"step exited non-zero; reports found={len(reports)}; log tail: {tail}")
+              elif not reports:
+                  annotate("error", "Text-only run", f"step_outcome={outcome} but no report.json was produced")
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write("\n".join(out) + "\n")
