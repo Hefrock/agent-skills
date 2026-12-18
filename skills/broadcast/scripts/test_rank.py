@@ -77,9 +77,11 @@ class RankStoriesBasics(unittest.TestCase):
         self.assertEqual(result["top_three"][0]["topic_scope"], "throughline")
         self.assertEqual(result["quick_hits"], [])
 
-    def test_broad_industry_item_goes_to_quick_hits(self):
+    def test_broad_industry_item_goes_to_quick_hits_when_no_top_slot_is_open(self):
+        # A fresh broad item can fill an EMPTY top slot (see
+        # RankStoriesTopStoryQualification); with none open it is a quick hit.
         items = [make_item(title="Hospital adopts new billing software", published_date="2026-09-01")]
-        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", top_three_count=0)
         self.assertEqual(result["top_three"], [])
         self.assertEqual(len(result["quick_hits"]), 1)
         self.assertEqual(result["quick_hits"][0]["topic_scope"], "broad_industry")
@@ -113,13 +115,13 @@ class RankStoriesBasics(unittest.TestCase):
             make_item(title="Older billing news", url="https://x.com/1", source_key="stat_news", published_date="2026-08-29"),  # age 3 -> 0.7
             make_item(title="Fresh billing news", url="https://x.com/2", source_key="stat_news", published_date="2026-09-01"),  # age 0 -> 1.0
         ]
-        result = rank.rank_stories(items, [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        result = rank.rank_stories(items, [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", top_three_count=0)
         self.assertEqual(result["quick_hits"][0]["title"], "Fresh billing news")
         self.assertEqual(result["quick_hits"][1]["title"], "Older billing news")
 
     def test_relevance_score_value_matches_source_registry(self):
         items = [make_item(source_key="stat_news", published_date="2026-08-29")]  # age 3 days
-        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", top_three_count=0)
         expected = source_registry.score_source_item(TEST_REGISTRY, "stat_news", 3)
         self.assertAlmostEqual(result["quick_hits"][0]["relevance_score"], expected)
 
@@ -131,7 +133,7 @@ class RankStoriesBasics(unittest.TestCase):
             make_item(title="Item A", url="https://x.com/1", source_key="stat_news", published_date="2026-08-30"),
             make_item(title="Item B", url="https://x.com/2", source_key="stat_news", published_date="2026-08-30"),
         ]
-        result = rank.rank_stories(items, [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        result = rank.rank_stories(items, [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", top_three_count=0)
         self.assertEqual(result["quick_hits"][0]["relevance_score"], result["quick_hits"][1]["relevance_score"])
         self.assertEqual(result["quick_hits"][0]["title"], "Item A")
 
@@ -152,7 +154,7 @@ class RankStoriesDedup(unittest.TestCase):
             make_item(title="Story broken here first", url="https://a.com/1", published_date="2026-09-01"),
             make_item(title="Story broken here first, syndicated", url="https://b.com/1", published_date="2026-09-01"),
         ]
-        result = rank.rank_stories(items, [vec(1, 0, 0), vec(0.999, 0.001, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        result = rank.rank_stories(items, [vec(1, 0, 0), vec(0.999, 0.001, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", top_three_count=0)
         self.assertEqual(len(result["dropped_duplicates"]), 1)
         self.assertEqual(result["dropped_duplicates"][0]["title"], "Story broken here first, syndicated")
         self.assertEqual(len(result["quick_hits"]), 1)
@@ -180,7 +182,7 @@ class RankStoriesDedup(unittest.TestCase):
     def test_rolling_followup_is_still_selected_and_tagged(self):
         store = dedup_store.record_story({"entries": []}, "url:seed", "Original coverage", vec(1, 0, 0), "2026-08-25")
         items = [make_item(title="Follow-up coverage", url="https://different-outlet.com/x", published_date="2026-09-01")]
-        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, store, "2026-09-01")
+        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, store, "2026-09-01", top_three_count=0)
         self.assertEqual(len(result["quick_hits"]), 1)
         self.assertEqual(result["quick_hits"][0]["dedup"]["classification"], "rolling_followup")
         self.assertEqual(result["quick_hits"][0]["dedup"]["days_since_first_seen"], 7)
@@ -279,6 +281,55 @@ class RankStoriesTopThreeSourceLimit(unittest.TestCase):
         self.assertEqual(len(result["top_three"]), 3)
 
 
+class RankStoriesTopStoryQualification(unittest.TestCase):
+    """On the real 12-18 stories, only one item matched a keyword: an
+    11-day-old ONC post scoring 0.447, below every quick hit (0.998).
+    Top slots now need a minimum score, and empty ones are filled with the
+    best remaining stories of any topic."""
+
+    def test_low_scoring_keyword_story_does_not_lead(self):
+        items = [make_item(source_key="stat_news", title="FHIR news from last week", url="https://stat.com/old", published_date="2026-08-21"),
+                 make_item(source_key="fda_guidance", title="Device software guidance", url="https://fda.gov/1", published_date="2026-09-01")]
+        result = rank.rank_stories(items, [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        self.assertEqual([x["title"] for x in result["top_three"]], ["Device software guidance"])
+        self.assertIn("FHIR news from last week", [x["title"] for x in result["quick_hits"]])
+
+    def test_empty_top_slots_are_filled_from_other_topics_one_per_source(self):
+        items = [make_item(source_key="fda_guidance", title="FHIR guidance", url="https://fda.gov/1"),
+                 make_item(source_key="stat_news", title="Hospital billing story", url="https://stat.com/1"),
+                 make_item(source_key="stat_news", title="Another billing story", url="https://stat.com/2"),
+                 make_item(source_key="fierce_healthcare", title="Payer merger story", url="https://fierce.com/1")]
+        result = rank.rank_stories(items, [vec(1, 0, 0, 0), vec(0, 1, 0, 0), vec(0, 0, 1, 0), vec(0, 0, 0, 1)],
+                                   TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        self.assertEqual(len(result["top_three"]), 3)
+        self.assertEqual(sorted(x["source_key"] for x in result["top_three"]), ["fda_guidance", "fierce_healthcare", "stat_news"])
+
+    def test_keyword_stories_win_ties_for_a_slot(self):
+        items = [make_item(source_key="stat_news", title="Agentic AI story", url="https://stat.com/1"),
+                 make_item(source_key="fierce_healthcare", title="Billing story", url="https://fierce.com/1")]
+        result = rank.rank_stories(items, [vec(1, 0), vec(0, 1)], TEST_REGISTRY, {"entries": []}, "2026-09-01", top_three_count=1)
+        self.assertEqual([x["title"] for x in result["top_three"]], ["Agentic AI story"])
+
+    def test_top_stories_are_in_score_order(self):
+        items = [make_item(source_key="stat_news", title="FHIR news two days old", url="https://stat.com/1", published_date="2026-08-30"),
+                 make_item(source_key="fda_guidance", title="Billing guidance", url="https://fda.gov/1")]
+        result = rank.rank_stories(items, [vec(1, 0), vec(0, 1)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        scores = [x["relevance_score"] for x in result["top_three"]]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+        self.assertEqual(result["top_three"][0]["title"], "Billing guidance")
+
+    def test_nothing_qualifies_means_no_top_stories(self):
+        items = [make_item(source_key="stat_news", title="Old FHIR story", url="https://stat.com/1", published_date="2026-08-01")]
+        result = rank.rank_stories(items, [vec(1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        self.assertEqual(result["top_three"], [])
+        self.assertEqual(len(result["quick_hits"]), 1)
+
+    def test_minimum_is_a_parameter(self):
+        items = [make_item(source_key="stat_news", title="Old FHIR story", url="https://stat.com/1", published_date="2026-08-01")]
+        result = rank.rank_stories(items, [vec(1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", top_story_min_score=0.0)
+        self.assertEqual(len(result["top_three"]), 1)
+
+
 class RankStoriesStorePersistence(unittest.TestCase):
     def test_survivors_are_recorded_into_the_returned_store(self):
         items = [make_item(url="https://a.com/1", published_date="2026-09-01")]
@@ -299,7 +350,7 @@ class RankStoriesStorePersistence(unittest.TestCase):
         # dropped it.
         store = dedup_store.record_story({"entries": []}, "url:seed", "Old story", vec(1, 0, 0), "2026-08-01")
         items = [make_item(title="Unrelated new story", url="https://a.com/1", published_date="2026-09-01")]
-        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, store, "2026-09-01", retention_days=14)
+        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, store, "2026-09-01", retention_days=14, top_three_count=0)
         self.assertEqual(result["quick_hits"][0]["dedup"]["classification"], "new")
         self.assertEqual(len(result["store"]["entries"]), 1)  # the stale entry is gone, only the new one remains
 
@@ -307,14 +358,14 @@ class RankStoriesStorePersistence(unittest.TestCase):
 class RankStoriesOutputFields(unittest.TestCase):
     def test_survivor_carries_ranking_fields(self):
         items = [make_item(url="https://a.com/1", published_date="2026-09-01")]
-        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", top_three_count=0)
         item = result["quick_hits"][0]
         for field in ("canonical_id", "relevance_score", "topic_scope", "dedup"):
             self.assertIn(field, item)
 
     def test_original_ingest_fields_are_preserved(self):
         items = [make_item(url="https://a.com/1", published_date="2026-09-01", summary="Original summary text")]
-        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", top_three_count=0)
         item = result["quick_hits"][0]
         self.assertEqual(item["summary"], "Original summary text")
         self.assertEqual(item["url"], "https://a.com/1")
@@ -333,8 +384,11 @@ class RankStoriesRealConfig(unittest.TestCase):
             make_item(source_key="stat_news", title="Hospitals adopt new billing software", url="https://statnews.com/1", published_date="2026-09-01"),
         ]
         result = rank.rank_stories(items, [vec(1, 0, 0), vec(0, 1, 0)], registry, {"entries": []}, "2026-09-01")
-        self.assertEqual(len(result["top_three"]), 1)  # "clinical ai assurance" is a real throughline keyword
-        self.assertEqual(len(result["quick_hits"]), 1)
+        # "clinical ai assurance" is a real throughline keyword, so the FDA
+        # item takes the first top slot; the fresh STAT item fills an empty one.
+        self.assertEqual([x["source_key"] for x in result["top_three"]], ["fda_guidance", "stat_news"])
+        self.assertEqual([x["topic_scope"] for x in result["top_three"]], ["throughline", "broad_industry"])
+        self.assertEqual(result["quick_hits"], [])
 
 
 class SummarizeSourceUtilization(unittest.TestCase):
@@ -353,7 +407,7 @@ class SummarizeSourceUtilization(unittest.TestCase):
 
     def test_quick_hits_item_counted_as_candidate_and_selected_quick_hits(self):
         items = [make_item(source_key="stat_news", title="Hospital adopts new billing software", published_date="2026-09-01")]
-        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", top_three_count=0)
         util = rank.summarize_source_utilization(result)
         self.assertEqual(util["stat_news"]["selected_quick_hits"], 1)
         self.assertEqual(util["stat_news"]["selected_total"], 1)
@@ -361,7 +415,7 @@ class SummarizeSourceUtilization(unittest.TestCase):
 
     def test_not_selected_item_counts_as_candidate_with_zero_selection_rate(self):
         items = [make_item(source_key="stat_news", title="Billing software news", published_date="2026-09-01")]
-        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", quick_hits_count=0)
+        result = rank.rank_stories(items, [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", quick_hits_count=0, top_three_count=0)
         util = rank.summarize_source_utilization(result)
         self.assertEqual(util["stat_news"], {
             "candidates": 1, "selected_top_three": 0, "selected_quick_hits": 0,
@@ -409,8 +463,7 @@ class SummarizeSourceUtilization(unittest.TestCase):
             make_item(source_key="stat_news", title="Story two", url="https://x.com/2", published_date="2026-09-01"),
         ]
         result = rank.rank_stories(
-            items, [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", quick_hits_count=1,
-        )
+            items, [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01", quick_hits_count=1, top_three_count=0)
         util = rank.summarize_source_utilization(result)
         self.assertEqual(util["stat_news"]["candidates"], 2)
         self.assertEqual(util["stat_news"]["selected_total"], 1)

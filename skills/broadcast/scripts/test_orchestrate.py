@@ -733,7 +733,8 @@ class ReportJson(RunEpisodeWiring):
         self.assertIn("pubmed", util)
         self.assertIn("stat_news", util)
         self.assertEqual(util["pubmed"]["selected_top_three"], 1)
-        self.assertEqual(util["stat_news"]["selected_quick_hits"], 1)
+        # Not a keyword story, but fresh enough to fill an empty top slot.
+        self.assertEqual(util["stat_news"]["selected_top_three"], 1)
         # A source that never appeared in this run's fake_fetch_fn output
         # (e.g. arxiv) has no entry at all — see summarize_source_utilization's
         # own docstring for why this isn't faked as a zero-candidates row.

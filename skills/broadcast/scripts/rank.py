@@ -46,6 +46,11 @@ DEFAULT_QUICK_HITS_COUNT = 7
 # At most this many top stories from one source. On 2026-12-18 all three
 # top stories were ONC blog posts. None lifts the limit.
 DEFAULT_TOP_THREE_PER_SOURCE = 1
+# A top story must score at least this. Regulatory and peer-reviewed items
+# (floor 0.9) always clear it; news and agency-blog items (floor 0.4,
+# 3-day half-life) clear it for about 4.7 days. Provisional: set after an
+# 11-day-old ONC post (0.447) led the 2026-12-18 replay over 0.998 papers.
+DEFAULT_TOP_STORY_MIN_SCORE = 0.6
 
 
 def rank_stories(
@@ -59,6 +64,7 @@ def rank_stories(
     retention_days: int = dedup_store.DEFAULT_RETENTION_DAYS,
     similarity_threshold: float = dedup_store.DEFAULT_SIMILARITY_THRESHOLD,
     top_three_per_source: int | None = DEFAULT_TOP_THREE_PER_SOURCE,
+    top_story_min_score: float = DEFAULT_TOP_STORY_MIN_SCORE,
 ) -> dict:
     """items is a list of ingest.py-shaped normalized items (any source);
     embeddings[i] must be the pre-computed embedding for items[i] (same
@@ -91,8 +97,12 @@ def rank_stories(
     only persists if the caller saves the store, which the episode
     workflow does only when an episode is published.
 
-    top_three_per_source caps how many top stories one source can supply;
-    the rest compete for quick hits.
+    Top stories are chosen in two passes, both requiring a score of at
+    least top_story_min_score and at most top_three_per_source per source:
+    first throughline (keyword) items, best first; then, for any slot
+    still empty, the best remaining items of any topic. The chosen top
+    stories are returned in score order. Everything not chosen competes
+    for quick hits.
 
     Every surviving item in top_three/quick_hits/not_selected carries the
     original ingest.py fields plus: canonical_id, relevance_score,
@@ -166,19 +176,23 @@ def rank_stories(
     sort_key = lambda x: (x["relevance_score"], x["published_date"])  # noqa: E731
 
     throughline_candidates.sort(key=sort_key, reverse=True)
+    broad_candidates.sort(key=sort_key, reverse=True)
     top_three: list[dict] = []
     per_source: dict[str, int] = {}
-    for candidate in throughline_candidates:
-        if len(top_three) == top_three_count:
-            break
-        if top_three_per_source is not None and per_source.get(candidate["source_key"], 0) >= top_three_per_source:
-            continue
-        top_three.append(candidate)
-        per_source[candidate["source_key"]] = per_source.get(candidate["source_key"], 0) + 1
+    for pool in (throughline_candidates, broad_candidates):
+        for candidate in pool:
+            if len(top_three) == top_three_count:
+                break
+            if candidate["relevance_score"] < top_story_min_score:
+                continue
+            if top_three_per_source is not None and per_source.get(candidate["source_key"], 0) >= top_three_per_source:
+                continue
+            top_three.append(candidate)
+            per_source[candidate["source_key"]] = per_source.get(candidate["source_key"], 0) + 1
+    top_three.sort(key=sort_key, reverse=True)
     top_ids = {x["canonical_id"] for x in top_three}
-    overflow = [x for x in throughline_candidates if x["canonical_id"] not in top_ids]
 
-    quick_hits_pool = overflow + broad_candidates
+    quick_hits_pool = [x for x in throughline_candidates + broad_candidates if x["canonical_id"] not in top_ids]
     quick_hits_pool.sort(key=sort_key, reverse=True)
     quick_hits = quick_hits_pool[:quick_hits_count]
 
