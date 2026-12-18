@@ -1002,7 +1002,7 @@ class VoiceBackendCli(unittest.TestCase):
     def _fake_wav(*args, **kwargs):
         return orchestrate.audio_synth._pcm_to_wav(b"\x00\x00" * 2400)
 
-    def _main(self, argv, available=True, mp3=b"ID3fake-mp3"):
+    def _main(self, argv, available=True, mp3=b"ID3fake-mp3", key="k"):
         class ClientCtx(FakeEvidenceClient):
             def __init__(self, store_path=None):
                 super().__init__()
@@ -1030,7 +1030,7 @@ class VoiceBackendCli(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         with mock.patch.object(sys, "argv", ["orchestrate.py", "--data-dir", tmp, "--date", "2026-09-02"] + argv), \
-             mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}, clear=True), \
+             mock.patch.dict(os.environ, {"GEMINI_API_KEY": key} if key else {}, clear=True), \
              mock.patch.object(orchestrate, "ingest_all", return_value={"items": list(self.ITEMS), "failed": []}), \
              mock.patch.object(orchestrate, "embed_items", side_effect=fake_embed_items), \
              mock.patch.object(orchestrate.evidence_pinning_client, "EvidencePinningClient", ClientCtx), \
@@ -1114,6 +1114,102 @@ class VoiceBackendCli(unittest.TestCase):
         self.assertIn("boom", r["report"]["episode_mp3_error"])
         self.assertTrue(os.path.exists(os.path.join(r["episode_dir"], "episode.wav")))
         self.assertFalse(os.path.exists(os.path.join(r["episode_dir"], "episode.mp3")))
+
+
+class LexicalDedup(unittest.TestCase):
+    """--dedup-method lexical: duplicate detection by word fingerprints instead
+    of Gemini embeddings, so a run with free voices and no narration needs no
+    Google key at all."""
+
+    def setUp(self):
+        self.registry = source_registry.load_registry(CONFIG_PATH)
+
+    @staticmethod
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("lexical dedup must not call the embedding service")
+
+    def _fetch(self, source, n):
+        if source["key"] == "pubmed":
+            return [make_item("pubmed", "https://doi.org/10.1000/abc1", "FHIR interoperability advances clinical decision support")]
+        if source["key"] == "stat_news":
+            # the same story twice, at two URLs: only similarity can catch this
+            return [make_item("stat_news", "https://statnews.com/a", "Hospital adopts new scheduling software"),
+                    make_item("stat_news", "https://statnews.com/b", "Hospital adopts new scheduling software")]
+        return []
+
+    def _run(self, **kwargs):
+        return orchestrate.run_episode("2026-09-02", self.registry, {"entries": []}, FakeEvidenceClient(), None,
+                                       fetch_fn=self._fetch, text_only=True, **kwargs)
+
+    def test_lexical_makes_no_embedding_calls_and_says_so(self):
+        result = self._run(dedup_method="lexical", embed_fn=self._forbidden)
+        self.assertEqual(result["call_counts"]["embed"], 0)
+        self.assertEqual(result["dedup_method"], "lexical")
+        self.assertTrue(result["qa_result"]["passed"], result["qa_result"]["checks"])
+
+    def test_lexical_catches_the_same_story_at_two_urls(self):
+        result = self._run(dedup_method="lexical")
+        self.assertEqual(len(result["rank_result"]["dropped_duplicates"]), 1)
+
+    def test_dry_run_estimates_no_embedding_calls_for_lexical(self):
+        result = self._run(dedup_method="lexical", dry_run=True)
+        self.assertEqual(result["embed_calls_estimate"], 0)
+
+    def test_unknown_method_is_an_error(self):
+        with self.assertRaises(ValueError):
+            self._run(dedup_method="psychic")
+
+    def test_compare_reports_both_methods_on_the_same_items(self):
+        fake_embed = lambda text, key: [1.0, float(len(text) % 7), 0.5]  # noqa: E731
+        result = self._run(embed_fn=fake_embed, dedup_compare=True)
+        comparison = result["dedup_comparison"]
+        self.assertEqual(comparison["pairs"], 3)  # three ingested items
+        self.assertEqual({row["threshold"] for row in comparison["lexical"]}, {0.5, 0.6, 0.7, 0.8, 0.9})
+        self.assertEqual(result["dedup_method"], "embedding")
+        self.assertIn("dedup_comparison", orchestrate._report_json(result))
+
+    def test_compare_is_skipped_under_lexical(self):
+        result = self._run(dedup_method="lexical", dedup_compare=True)
+        self.assertIsNone(result["dedup_comparison"])
+
+
+class KeyGate(VoiceBackendCli):
+    """GEMINI_API_KEY is required only for what actually uses it: embedding
+    dedup, Gemini narration, Gemini TTS."""
+
+    def _main_without_key(self, argv):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return self._main(argv, key=None)
+
+    def test_free_voices_without_narration_and_lexical_dedup_need_no_key(self):
+        r = self._main(["--voice-backend", "edge", "--no-narration", "--dedup-method", "lexical"], key=None)
+        self.assertEqual(r["code"], 0, r["stderr"])
+        self.assertEqual(r["report"]["dedup_method"], "lexical")
+
+    def test_text_only_with_lexical_needs_no_key(self):
+        r = self._main(["--text-only", "--dedup-method", "lexical"], key=None)
+        self.assertEqual(r["code"], 0, r["stderr"])
+
+    def test_embedding_dedup_still_needs_the_key(self):
+        r = self._main(["--text-only"], key=None)
+        self.assertEqual(r["code"], 2)
+        self.assertIn("embeddings", r["stderr"])
+
+    def test_narration_still_needs_the_key(self):
+        r = self._main(["--voice-backend", "edge", "--dedup-method", "lexical"], key=None)
+        self.assertEqual(r["code"], 2)
+        self.assertIn("narration", r["stderr"])
+
+    def test_gemini_voices_still_need_the_key(self):
+        r = self._main(["--no-narration", "--dedup-method", "lexical"], key=None)
+        self.assertEqual(r["code"], 2)
+        self.assertIn("TTS", r["stderr"])
+
+    def test_cli_passes_method_and_compare_through(self):
+        r = self._main(["--text-only", "--dedup-compare"])
+        kwargs = r["run_episode"].call_args.kwargs
+        self.assertEqual(kwargs["dedup_method"], "embedding")
+        self.assertTrue(kwargs["dedup_compare"])
 
 
 class MainApiKeyGate(unittest.TestCase):

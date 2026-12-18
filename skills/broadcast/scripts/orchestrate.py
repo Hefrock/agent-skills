@@ -192,6 +192,8 @@ def run_episode(
     quick_hits_count: int = rank.DEFAULT_QUICK_HITS_COUNT,
     text_only: bool = False,
     embed_delay_seconds: float = 0.0,
+    dedup_method: str = "embedding",
+    dedup_compare: bool = False,
 ) -> dict:
     """The full pipeline for one day's episode, wired end to end: ingest
     -> embed -> rank -> pin evidence -> generate script -> narrate (best-
@@ -369,6 +371,10 @@ def run_episode(
     synth_cache_hits that avoided a call. These are not HTTP attempts: a
     429 retry inside gemini_retry-backed calls is not counted here, so they
     are a lower bound on quota actually consumed."""
+    if dedup_method not in ("embedding", "lexical"):
+        raise ValueError(f"dedup_method must be 'embedding' or 'lexical', got {dedup_method!r}")
+    lexical = dedup_method == "lexical"
+
     ingest_result = ingest_all(registry, max_results_per_source, fetch_fn)
 
     if dry_run:
@@ -379,7 +385,7 @@ def run_episode(
             "dry_run": True,
             "ingest_failed": ingest_result["failed"],
             "items_ingested": items_ingested,
-            "embed_calls_estimate": items_ingested,
+            "embed_calls_estimate": 0 if lexical else items_ingested,
             "narration_calls_estimate_max": 0 if text_only else max_selected_stories,
             # +4: intro/disclosure/quick_hits_transition/outro — the fixed
             # connective segments every real script can carry (quick_hits_
@@ -389,11 +395,23 @@ def run_episode(
             "synth_calls_estimate_max": 0 if text_only else max_selected_stories + 4,
         }
 
-    embed_result = embed_items(ingest_result["items"], api_key, embed_fn, delay_seconds=embed_delay_seconds)
+    if lexical:
+        # word fingerprints: no network, no key, nothing to pace
+        embed_result = embed_items(ingest_result["items"], api_key, dedup_store.embed_lexical)
+        similarity_threshold = dedup_store.DEFAULT_LEXICAL_SIMILARITY_THRESHOLD
+    else:
+        embed_result = embed_items(ingest_result["items"], api_key, embed_fn, delay_seconds=embed_delay_seconds)
+        similarity_threshold = dedup_store.DEFAULT_SIMILARITY_THRESHOLD
+
+    dedup_comparison = None
+    if dedup_compare and not lexical:
+        texts = [f"{item['title']} {item['summary']}" for item in embed_result["items"]]
+        dedup_comparison = dedup_store.compare_methods(texts, embed_result["embeddings"])
 
     rank_result = rank.rank_stories(
         embed_result["items"], embed_result["embeddings"], registry, store, current_date=run_date,
         top_three_count=top_three_count, quick_hits_count=quick_hits_count,
+        similarity_threshold=similarity_threshold,
     )
 
     selected = rank_result["top_three"] + rank_result["quick_hits"]
@@ -449,10 +467,13 @@ def run_episode(
     return {
         "run_date": run_date,
         "text_only": text_only,
+        "dedup_method": dedup_method,
+        "dedup_comparison": dedup_comparison,
         "archive_entries": archive_entries,
         "call_counts": {
-            # embed_items() makes exactly one embed_fn call per ingested item
-            "embed": len(ingest_result["items"]),
+            # embed_items() makes exactly one embed_fn call per ingested item;
+            # lexical fingerprints are computed locally and are not API calls
+            "embed": 0 if lexical else len(ingest_result["items"]),
             "narrate": narration_result["narration_attempted"] if narration_result else 0,
             "synth": synth_calls,
             "synth_cache_hits": synth_cache_hits,
@@ -494,6 +515,8 @@ def _report_json(result: dict) -> dict:
     return {
         "run_date": result["run_date"],
         "text_only": result["text_only"],
+        "dedup_method": result["dedup_method"],
+        **({"dedup_comparison": result["dedup_comparison"]} if result["dedup_comparison"] is not None else {}),
         "call_counts": result["call_counts"],
         "archive_entry_count": len(result["archive_entries"]),
         "ingest_failed": result["ingest_failed"],
@@ -533,6 +556,17 @@ def main() -> int:
         help=f"Pause between voice synthesis calls. Default: {DEFAULT_SYNTH_DELAY_SECONDS} s for the Gemini backend, to stay under "
         "Gemini TTS's real rate limit (confirmed live: a tight sequential loop with no delay hit HTTP 429s and read timeouts); "
         "0 for the edge backend, whose live bursts needed no pacing.",
+    )
+    parser.add_argument(
+        "--dedup-method", choices=["embedding", "lexical"], default="embedding",
+        help="How same-story duplicates are found. 'embedding' (default): one Gemini embedding call per story, needs "
+        "GEMINI_API_KEY. 'lexical': word fingerprints computed locally, no key and no API calls; its threshold is "
+        "provisional until --dedup-compare has been run on real days.",
+    )
+    parser.add_argument(
+        "--dedup-compare", action="store_true",
+        help="With --dedup-method embedding: also score every pair of the day's stories with the lexical method and "
+        "write the agreement to report.json (dedup_comparison), to calibrate the lexical threshold on real data.",
     )
     parser.add_argument(
         "--show-name", default="Healthcare AI Briefing",
@@ -599,8 +633,16 @@ def main() -> int:
     args = parser.parse_args()
 
     api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key and not args.dry_run:
-        print("GEMINI_API_KEY must be set — embeddings, narration, and audio synthesis all require it.", file=sys.stderr)
+    needs_key = []
+    if not args.dry_run:
+        if args.dedup_method == "embedding":
+            needs_key.append("embeddings (--dedup-method embedding; use --dedup-method lexical to avoid)")
+        if args.enable_narration and not args.text_only:
+            needs_key.append("narration (use --no-narration to avoid)")
+        if args.voice_backend == "gemini" and not args.text_only:
+            needs_key.append("Gemini TTS (use --voice-backend edge to avoid)")
+    if needs_key and not api_key:
+        print("GEMINI_API_KEY must be set for: " + "; ".join(needs_key), file=sys.stderr)
         return 2
 
     os.makedirs(args.data_dir, exist_ok=True)
@@ -655,7 +697,8 @@ def main() -> int:
             synth_cache_dir=synth_cache_dir,
             top_three_count=args.top_three_count, quick_hits_count=args.quick_hits_count,
             host_style=args.host_style, text_only=args.text_only, embed_delay_seconds=args.embed_delay_seconds,
-            show_name=args.show_name, **voice_kwargs,
+            show_name=args.show_name, dedup_method=args.dedup_method, dedup_compare=args.dedup_compare,
+            **voice_kwargs,
         )
 
     dedup_store.save_store(result["store"], store_path)
