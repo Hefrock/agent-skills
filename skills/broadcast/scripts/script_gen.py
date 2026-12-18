@@ -75,14 +75,17 @@ DEFAULT_QUICK_HIT_MAX_WORDS = 60
 _SENTENCE_BREAK = re.compile(r"""(?<=[.!?])\s+(?=[A-Z0-9"“(\[])""")
 
 
-def _lead_sentences(text: str, max_words: int) -> str:
-    """The source's own leading sentences, whole, up to max_words. Always
-    at least the first sentence, even if it alone is longer: cutting
-    mid-sentence would put words in a different order than the source.
-    The result is a verbatim prefix of text (still facts only, no
-    model-written words); the full summary stays in the archive and
-    show notes."""
+# Categories whose summaries are research abstracts: background first,
+# finding last. On the 2026-12-18 quick hits the closing sentences carried
+# the result in 5 of 7 abstracts, the opening sentences in none. News and
+# regulatory text keeps its opening, where a news story puts its point.
+CLOSING_SENTENCE_CATEGORIES = frozenset({"peer_reviewed", "preprint"})
+
+
+def _whole_sentences(text: str, max_words: int, from_end: bool) -> str:
     sentences = _SENTENCE_BREAK.split(text.strip())
+    if from_end:
+        sentences.reverse()
     kept, count = [], 0
     for sentence in sentences:
         words = len(sentence.split())
@@ -90,7 +93,26 @@ def _lead_sentences(text: str, max_words: int) -> str:
             break
         kept.append(sentence)
         count += words
+    if from_end:
+        kept.reverse()
     return " ".join(kept)
+
+
+def _lead_sentences(text: str, max_words: int) -> str:
+    """The source's own leading sentences, whole, up to max_words. Always
+    at least the first sentence, even if it alone is longer: cutting
+    mid-sentence would put words in a different order than the source.
+    The result is a verbatim prefix of text (still facts only, no
+    model-written words); the full summary stays in the archive and
+    show notes."""
+    return _whole_sentences(text, max_words, from_end=False)
+
+
+def _closing_sentences(text: str, max_words: int) -> str:
+    """Same as _lead_sentences(), from the end: the source's own closing
+    sentences, whole, up to max_words, always at least the last one. A
+    verbatim suffix of text."""
+    return _whole_sentences(text, max_words, from_end=True)
 
 
 def _format_date_for_speech(iso_date: str) -> str:
@@ -106,7 +128,12 @@ def _source_name(registry: dict, source_key: str) -> str:
 
 
 def _render_story_text(item: dict, registry: dict, max_words: int | None = None) -> str:
-    summary = item["summary"] if max_words is None else _lead_sentences(item["summary"], max_words)
+    if max_words is None:
+        summary = item["summary"]
+    elif source_registry.get_source(registry, item["source_key"])["category"] in CLOSING_SENTENCE_CATEGORIES:
+        summary = _closing_sentences(item["summary"], max_words)
+    else:
+        summary = _lead_sentences(item["summary"], max_words)
     title = item["title"] if item["title"].endswith((".", "?", "!")) else f"{item['title']}."
     return f"{title} {summary} Source: {_source_name(registry, item['source_key'])}."
 
