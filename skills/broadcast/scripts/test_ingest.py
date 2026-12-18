@@ -501,8 +501,36 @@ class ParseRssXml(unittest.TestCase):
         self.assertEqual(items[0]["title"], "M&A: Cureety Acquires Reimagine Care to Expand Precision Oncology Platform")
         self.assertEqual(items[0]["url"], "https://hitconsultant.net/2026/09/02/cureety-acquires-reimagine-care/")
         self.assertIn("Cureety has acquired Nashville-based Reimagine Care", items[0]["summary"])
-        self.assertIn("Read More", items[0]["summary"])
+        # "What You Should Know" and "... Read More" are stripped: both were
+        # read aloud in the 2026-12-18 draft.
+        self.assertEqual(items[0]["summary"], "Paris-based precision oncology company Cureety has acquired Nashville-based Reimagine Care.")
         self.assertNotIn("<a ", items[0]["summary"])
+
+    def test_read_more_after_a_cut_sentence_becomes_an_ellipsis(self):
+        # Real shape from the 2026-12-18 draft: the excerpt stops mid-sentence.
+        xml = RSS_FIXTURE_HIT_CONSULTANT_SHAPE.replace(
+            "What You Should Know Paris-based precision oncology company Cureety has acquired Nashville-based Reimagine Care.",
+            "What You Should Know Five-Pillar Strategic Assessment, accelerating analytics delivery while preparing Sharp’s infrastructure")
+        items = ingest.parse_rss_xml(xml, source_key="hit_consultant")
+        self.assertEqual(items[0]["summary"], "Five-Pillar Strategic Assessment, accelerating analytics delivery while preparing Sharp’s infrastructure…")
+
+    def test_what_you_should_know_mid_text_is_kept(self):
+        xml = RSS_FIXTURE_HIT_CONSULTANT_SHAPE.replace(
+            "What You Should Know Paris-based", "Here is what you should know about Paris-based")
+        items = ingest.parse_rss_xml(xml, source_key="hit_consultant")
+        self.assertTrue(items[0]["summary"].startswith("Here is what you should know about Paris-based"))
+
+    def test_stat_plus_paywall_marker_is_removed_from_titles(self):
+        for raw, clean in [
+            ("STAT+: Experiments show AI agents currently lack the ability to reason about science",
+             "Experiments show AI agents currently lack the ability to reason about science"),
+            ("Opinion: STAT+: Patrick J. Kennedy: We must measure mental health care",
+             "Opinion: Patrick J. Kennedy: We must measure mental health care"),
+            ("Opinion: I’m a radiologist. Before you upload your MRI to an AI chatbot, read this",
+             "Opinion: I’m a radiologist. Before you upload your MRI to an AI chatbot, read this"),
+        ]:
+            xml = RSS_FIXTURE_ONC_ASTP_SHAPE.replace("Nine Teams, One Mission: Meet the EHIgnite Phase 1 Winners", raw)
+            self.assertEqual(ingest.parse_rss_xml(xml, source_key="stat_news")[0]["title"], clean)
 
     def test_cms_shaped_feed_produces_an_item(self):
         # Regression coverage for the real, messy CMS shape confirmed live

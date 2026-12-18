@@ -543,6 +543,11 @@ def _report_json(result: dict) -> dict:
              "first_seen_date": a["dedup"].get("first_seen_date")}
             for a in result["rank_result"].get("already_aired", [])
         ],
+        "off_topic_count": len(result["rank_result"].get("off_topic", [])),
+        "off_topic": [
+            {"title": o["title"], "source_key": o["source_key"], "url": o["url"]}
+            for o in result["rank_result"].get("off_topic", [])
+        ],
         "source_utilization": rank.summarize_source_utilization(result["rank_result"]),
         "pinned_count": len(result["pinned"]["pinned"]),
         "pinned_skipped_no_summary_count": len(result["pinned"]["skipped_no_summary"]),

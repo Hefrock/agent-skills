@@ -190,6 +190,46 @@ class RelevanceScore(unittest.TestCase):
         self.assertAlmostEqual(score, 1.0)
 
 
+class MatchesShowTopic(unittest.TestCase):
+    """News feeds cover all of health. The 2026-12-18 draft read STAT
+    stories on Hawaii cancer travel, sunscreen and mental-health billing.
+    A news item now needs an AI term (whole word) or a throughline keyword."""
+
+    def setUp(self):
+        self.registry = source_registry.load_registry(REAL_CONFIG_PATH)
+
+    def _m(self, text):
+        return source_registry.matches_show_topic(text, self.registry)
+
+    def test_real_off_topic_stat_stories_do_not_match(self):
+        for text in [
+            "Opinion: Patrick J. Kennedy: We must measure mental health care by whether people get better. We still judge mental health coverage by whether a claim was paid, not whether a patient improved or crises were averted, writes Patrick J. Kennedy.",
+            "‘We have to fly off island for radiation and chemotherapy’. HONOLULU — Distance has always been one of the greatest obstacles for rural cancer patients.",
+            "In Hawaiʻi, a dire shortage of clinical trials leaves some cancer patients with few options.",
+            "How influencers twisted the ‘sunscreen paradox’ into a false cancer scare. A claim that sunscreen causes skin cancer went viral this summer, but social media influencers distorted the findings, he said.",
+        ]:
+            self.assertFalse(self._m(text), text[:50])
+
+    def test_real_on_topic_stories_match(self):
+        for text in [
+            "Opinion: I’m a radiologist. Before you upload your MRI to an AI chatbot, read this.",
+            "Experiments show AI agents currently lack the ability to reason about science.",
+            "Sharp HealthCare and WellStack Partner to Modernize Enterprise Data, Analytics, and Agentic AI.",
+            # no AI term, but "interoperability" is a throughline keyword
+            "Epic, health systems disclose new details in patient data lawsuit, taking records from interoperability networks.",
+        ]:
+            self.assertTrue(self._m(text), text[:50])
+
+    def test_whole_words_only(self):
+        self.assertFalse(self._m("The chair said the plan was fair and plain."))
+        self.assertTrue(self._m("Hospitals deploy chatbots and LLMs."))
+        self.assertTrue(self._m("A machine-learning model and an A.I. tool."))
+
+    def test_categories_that_require_a_topic_match(self):
+        required = {name for name, c in self.registry["categories"].items() if c.get("require_topic_match")}
+        self.assertEqual(required, {"industry_press", "agency_blog"})
+
+
 class ClassifyTopicScope(unittest.TestCase):
     def setUp(self):
         self.keywords = ["fhir", "clinical ai", "agentic"]

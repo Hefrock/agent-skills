@@ -355,6 +355,12 @@ def _clean_html_text(raw: str) -> str:
 
 _WORDPRESS_FOOTER = re.compile(r"\s*The post .+? appeared first on .+?\s*\.?\s*$")
 _TRAILING_BRACKETED_ELLIPSIS = re.compile(r"\s*\[(?:…|\.\.\.)\]\s*$")
+# HIT Consultant opens every excerpt with "What You Should Know" and ends it
+# with "... Read More" (a link); STAT marks paywalled titles "STAT+:". All
+# three were read aloud in the 2026-12-18 draft.
+_LEADING_WHAT_YOU_SHOULD_KNOW = re.compile(r"^What You Should Know\s*[:\-–—]?\s*")
+_TRAILING_READ_MORE = re.compile(r"\s*(?:\.\.\.|…)?\s*Read More\s*$")
+_STAT_PLUS = re.compile(r"\bSTAT\+:\s*")
 
 
 def _strip_feed_boilerplate(summary: str) -> str:
@@ -363,7 +369,19 @@ def _strip_feed_boilerplate(summary: str) -> str:
     episode read that footer aloud three times. Remove the footer (only
     at the very end), then turn a trailing "[…]" into a plain "…"."""
     summary = _WORDPRESS_FOOTER.sub("", summary)
-    return _TRAILING_BRACKETED_ELLIPSIS.sub("…", summary).strip()
+    summary = _TRAILING_BRACKETED_ELLIPSIS.sub("…", summary).strip()
+    summary = _LEADING_WHAT_YOU_SHOULD_KNOW.sub("", summary)
+    if _TRAILING_READ_MORE.search(summary):
+        summary = _TRAILING_READ_MORE.sub("", summary).strip()
+        # A cut-off excerpt keeps a plain "…" so it is heard as unfinished.
+        if summary and summary[-1] not in ".!?…\"”’":
+            summary += "…"
+    return summary.strip()
+
+
+def _strip_title_markers(title: str) -> str:
+    """Remove STAT's "STAT+:" paywall marker from a title."""
+    return _STAT_PLUS.sub("", title).strip()
 
 
 def _parse_rss_pubdate(raw: str) -> str | None:
@@ -445,7 +463,7 @@ def parse_rss_xml(xml: str, source_key: str) -> list[dict]:
 
         items.append(normalize_item(
             source_key=source_key,
-            title=_clean_html_text(title_match.group(1)),
+            title=_strip_title_markers(_clean_html_text(title_match.group(1))),
             url=url,
             published_date=published,
             summary=summary,
