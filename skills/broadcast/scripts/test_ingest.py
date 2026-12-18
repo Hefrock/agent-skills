@@ -241,6 +241,28 @@ class PubmedAndArxivEntities(unittest.TestCase):
         self.assertIn("(p < 0.05, R&D)", item["summary"])
 
 
+class PubmedJournal(unittest.TestCase):
+    """The spoken source line now names the journal: "PubMed / NCBI
+    E-utilities" was read after all seven quick hits."""
+
+    def test_journal_title_is_captured(self):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace(
+            "<Article>", "<Article>\n<Journal>\n<ISSN>2561-326X</ISSN>\n<Title>JMIR formative research</Title>\n<ISOAbbreviation>JMIR Form Res</ISOAbbreviation>\n</Journal>", 1)
+        self.assertEqual(ingest.parse_pubmed_efetch_xml(xml)[0]["journal"], "JMIR formative research")
+
+    def test_journal_entities_are_decoded(self):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace(
+            "<Article>", "<Article>\n<Journal><Title>Journal of law &amp;amp; medicine</Title></Journal>", 1)
+        self.assertEqual(ingest.parse_pubmed_efetch_xml(xml)[0]["journal"], "Journal of law & medicine")
+
+    def test_no_journal_means_no_journal_key(self):
+        self.assertNotIn("journal", ingest.parse_pubmed_efetch_xml(PUBMED_FIXTURE_NUMERIC_MONTH)[0])
+
+    def test_book_title_elsewhere_in_the_record_is_not_mistaken_for_a_journal(self):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace("<Article>", "<Article>\n<Book><Title>Not a journal</Title></Book>", 1)
+        self.assertNotIn("journal", ingest.parse_pubmed_efetch_xml(xml)[0])
+
+
 class ParseArxivAtomXml(unittest.TestCase):
     def test_extracts_two_entries(self):
         items = ingest.parse_arxiv_atom_xml(ARXIV_FIXTURE)
@@ -1283,13 +1305,15 @@ class IngestFeedsIntoDownstreamModules(unittest.TestCase):
         source = self.source_registry.get_source(registry, "regulations_gov")
         self.assertEqual(source["category"], "regulatory")
 
-    def test_onc_astp_source_key_is_registered_in_the_real_config_as_regulatory_with_a_feed_url(self):
+    def test_onc_astp_source_key_is_registered_in_the_real_config_as_agency_blog_with_a_feed_url(self):
         # onc_astp is unlike the other three RSS sources: same parser, but
-        # category "regulatory" (not "industry_press"), since it's an
-        # agency's own blog, not third-party press coverage.
+        # its own category "agency_blog" (not "industry_press"), since it's
+        # an agency's own blog, not third-party press coverage. It was
+        # "regulatory" until the 2026-12-18 draft showed old blog posts
+        # outranking fresh news under the regulatory floor.
         registry = self.source_registry.load_registry(os.path.join(HERE, "..", "config", "sources.json"))
         source = self.source_registry.get_source(registry, "onc_astp")
-        self.assertEqual(source["category"], "regulatory")
+        self.assertEqual(source["category"], "agency_blog")
         self.assertIn("feed_url", source)
 
     def test_onc_astp_item_scores_against_the_real_registry_regulatory_category(self):

@@ -3,7 +3,7 @@
     "regulatory": {
       "authority_floor": 0.9,
       "half_life_days": 30,
-      "note": "FDA guidance, regulations.gov, ONC/ASTP, CMS. High floor, slow decay — a regulatory action stays relevant long after it's announced."
+      "note": "FDA guidance, regulations.gov, FDA MAUDE, CMS. High floor, slow decay — a regulatory action stays relevant long after it's announced."
     },
     "peer_reviewed": {
       "authority_floor": 0.9,
@@ -14,6 +14,11 @@
       "authority_floor": 0.4,
       "half_life_days": 3,
       "note": "arXiv, medRxiv. Low floor, fast decay — unreviewed, and today's preprint is stale news within days unless it's still trending (the rolling-window dedup store's job, not this rubric's)."
+    },
+    "agency_blog": {
+      "authority_floor": 0.4,
+      "half_life_days": 3,
+      "note": "ONC/ASTP's blog. A government source, but commentary rather than a rule or guidance, so it decays like news. Moved out of 'regulatory' after the first real draft (2026-12-18): with the 0.9 floor, posts from late September and November led the episode over fresh news."
     },
     "industry_press": {
       "authority_floor": 0.4,
@@ -63,7 +68,7 @@
     {
       "key": "onc_astp",
       "name": "ONC/ASTP",
-      "category": "regulatory",
+      "category": "agency_blog",
       "feed_url": "https://www.healthit.gov/buzz-blog/feed",
       "feed_url_verified": true,
       "feed_url_verified_note": "Confirmed live via the broadcast-live-smoke-test workflow (GitHub Actions run, 2026-09-02): 10 real items, parsed correctly by the existing generic RSS parser (fetch_rss/parse_rss_xml, same one built for STAT News/Fierce Healthcare) with no code changes needed — real dates parsed as standard RFC 822, no pubDate-format fix required unlike fierce_healthcare. Three guessed alternate slugs (/rss.xml on this path, and healthit.gov's site-root /feed which is a much shorter, non-blog feed) were checked and ruled out first."

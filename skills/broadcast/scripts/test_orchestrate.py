@@ -733,7 +733,8 @@ class ReportJson(RunEpisodeWiring):
         self.assertIn("pubmed", util)
         self.assertIn("stat_news", util)
         self.assertEqual(util["pubmed"]["selected_top_three"], 1)
-        self.assertEqual(util["stat_news"]["selected_quick_hits"], 1)
+        # Not a keyword story, but fresh enough to fill an empty top slot.
+        self.assertEqual(util["stat_news"]["selected_top_three"], 1)
         # A source that never appeared in this run's fake_fetch_fn output
         # (e.g. arxiv) has no entry at all — see summarize_source_utilization's
         # own docstring for why this isn't faked as a zero-candidates row.
@@ -1162,6 +1163,19 @@ class LexicalDedup(unittest.TestCase):
         self.assertEqual(row["matched_title"], "Hospital adopts new scheduling software")
         self.assertEqual(row["match"], "similarity")
         self.assertGreaterEqual(row["similarity"], 0.8)
+
+    def test_report_counts_and_lists_already_aired_stories(self):
+        first = self._run(dedup_method="lexical")
+        second = orchestrate.run_episode("2026-09-03", self.registry, first["rank_result"]["store"], FakeEvidenceClient(), None,
+                                         fetch_fn=self._fetch, text_only=True, dedup_method="lexical")
+        report = orchestrate._report_json(second)
+        # 3: both stories, plus the second URL of the syndicated one (it
+        # matches the aired story by similarity, so it is blocked too).
+        self.assertEqual(report["already_aired_count"], 3)
+        self.assertEqual(sorted(r["title"] for r in report["already_aired"]),
+                         ["FHIR interoperability advances clinical decision support",
+                          "Hospital adopts new scheduling software", "Hospital adopts new scheduling software"])
+        self.assertEqual(report["top_three_count"] + report["quick_hits_count"], 0)
 
     def test_dry_run_estimates_no_embedding_calls_for_lexical(self):
         result = self._run(dedup_method="lexical", dry_run=True)

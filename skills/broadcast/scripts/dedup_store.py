@@ -295,6 +295,32 @@ def record_story(store: dict, canonical_id: str, title: str, embedding: list[flo
     return store
 
 
+def touch(store: dict, story_id_value: str, current_date: str) -> dict:
+    """Update last_seen_date on an existing entry by story_id. Used for an
+    item blocked as already aired: it is still in its feed, so its aired
+    entry must not age out of the 14-day window (it would air again)."""
+    for entry in store["entries"]:
+        if entry["story_id"] == story_id_value:
+            entry["last_seen_date"] = max(entry["last_seen_date"], current_date)
+            return store
+    return store
+
+
+def mark_aired(store: dict, canonical_id: str, current_date: str) -> dict:
+    """Record that this story aired on current_date. The entry must already
+    exist (rank_stories() records every surviving item before selecting).
+    Entries from state saved before this field existed have no
+    aired_dates and count as never aired."""
+    sid = story_id(canonical_id)
+    for entry in store["entries"]:
+        if entry["story_id"] == sid:
+            dates = entry.setdefault("aired_dates", [])
+            if current_date not in dates:
+                dates.append(current_date)
+            return store
+    raise KeyError(f"no store entry for {canonical_id}; record_story() it first")
+
+
 # ── Calibration ─────────────────────────────────────────────────────────
 
 def compare_methods(

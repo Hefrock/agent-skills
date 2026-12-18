@@ -147,14 +147,15 @@ _MONTH_NAMES = {
 }
 
 
-def normalize_item(source_key: str, title: str, url: str, published_date: str, summary: str, id_hint: str | None = None) -> dict:
+def normalize_item(source_key: str, title: str, url: str, published_date: str, summary: str, id_hint: str | None = None,
+                   journal: str | None = None) -> dict:
     """The common shape every adapter produces. published_date must be an
     ISO YYYY-MM-DD string — every downstream consumer (source_registry's
     age-based scoring, dedup_store's date comparisons) assumes that format
     and will raise on anything else, deliberately, rather than silently
     mis-parsing a locale-specific date string."""
     date.fromisoformat(published_date)  # raises ValueError if malformed — fail here, not three stages downstream
-    return {
+    item = {
         "source_key": source_key,
         "title": title.strip(),
         "url": url,
@@ -162,6 +163,10 @@ def normalize_item(source_key: str, title: str, url: str, published_date: str, s
         "published_date": published_date,
         "summary": summary.strip(),
     }
+    # Only PubMed has a journal; other sources' items keep the original shape.
+    if journal:
+        item["journal"] = journal.strip()
+    return item
 
 
 # ── PubMed (NCBI E-utilities) ────────────────────────────────────────────
@@ -227,6 +232,13 @@ def parse_pubmed_efetch_xml(xml: str) -> list[dict]:
         pmid = pmid_match.group(1)
         title = _xml_field_text(title_match.group(1))
 
+        # The journal's full name, from <Journal><Title> only (a <Book> or
+        # other record part can also carry a <Title>). Spoken in place of
+        # the database name: "Published in JMIR formative research."
+        journal_block = re.search(r"<Journal>(.*?)</Journal>", article, re.DOTALL)
+        journal_title = re.search(r"<Title>(.*?)</Title>", journal_block.group(1), re.DOTALL) if journal_block else None
+        journal = _xml_field_text(journal_title.group(1)) if journal_title else None
+
         abstract_parts = re.findall(r"<AbstractText[^>]*>(.*?)</AbstractText>", article, re.DOTALL)
         summary = " ".join(_xml_field_text(p) for p in abstract_parts).strip()
 
@@ -246,6 +258,7 @@ def parse_pubmed_efetch_xml(xml: str) -> list[dict]:
             published_date=published,
             summary=summary,
             id_hint=f"pmid:{pmid}",
+            journal=journal,
         ))
     return items
 

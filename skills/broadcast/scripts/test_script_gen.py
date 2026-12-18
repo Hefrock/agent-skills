@@ -161,6 +161,24 @@ class SpokenLength(unittest.TestCase):
         self.assertNotIn("Sentence number 3 has", text)
 
 
+class SourceLine(unittest.TestCase):
+    def _story_text(self, **item_kwargs):
+        item = make_item("c1", title="T", summary="Short.", **item_kwargs)
+        pinned = {"pinned": [make_pinned_entry(item)]}
+        result = script_gen.generate_script(make_rank_result(top_three=[item]), pinned, REGISTRY, "2026-09-02")
+        return result["segments"][2]["text"]
+
+    def test_journal_is_named_instead_of_the_database(self):
+        item = make_item("c1", title="T", summary="Short.")
+        item["journal"] = "JMIR formative research"
+        pinned = {"pinned": [make_pinned_entry(item)]}
+        result = script_gen.generate_script(make_rank_result(quick_hits=[item]), pinned, REGISTRY, "2026-09-02")
+        self.assertTrue(result["segments"][-2]["text"].endswith("Short. Published in JMIR formative research."))
+
+    def test_no_journal_keeps_the_source_name(self):
+        self.assertTrue(self._story_text().endswith("Short. Source: PubMed / NCBI E-utilities."))
+
+
 class GenerateScript(unittest.TestCase):
     def test_intro_and_outro_always_present(self):
         result = script_gen.generate_script(make_rank_result(), {"pinned": []}, REGISTRY, "2026-09-02")
