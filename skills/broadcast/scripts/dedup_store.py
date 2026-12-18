@@ -231,7 +231,8 @@ def classify_story(
 
     Returns one of:
       {"classification": "new"}
-      {"classification": "same_day_duplicate", "matched_story_id": ..., "matched_title": ...}
+      {"classification": "same_day_duplicate", "matched_story_id": ..., "matched_title": ...,
+       "match": "canonical_id" | "similarity", "similarity": float | None}
       {"classification": "rolling_followup", "matched_story_id": ..., "matched_title": ...,
        "first_seen_date": ..., "days_since_first_seen": N}
     """
@@ -240,10 +241,13 @@ def classify_story(
     # Same-day: canonical ID exact match first, then embedding similarity.
     for entry in same_day_entries:
         if entry["canonical_id"] == canonical_id:
-            return {"classification": "same_day_duplicate", "matched_story_id": entry["story_id"], "matched_title": entry["title"]}
+            return {"classification": "same_day_duplicate", "matched_story_id": entry["story_id"], "matched_title": entry["title"],
+                    "match": "canonical_id", "similarity": None}
     for entry in same_day_entries:
-        if cosine_similarity(embedding, entry["embedding"]) >= similarity_threshold:
-            return {"classification": "same_day_duplicate", "matched_story_id": entry["story_id"], "matched_title": entry["title"]}
+        similarity = cosine_similarity(embedding, entry["embedding"])
+        if similarity >= similarity_threshold:
+            return {"classification": "same_day_duplicate", "matched_story_id": entry["story_id"], "matched_title": entry["title"],
+                    "match": "similarity", "similarity": round(similarity, 4)}
 
     # Rolling window: same idea, against the persisted store (already pruned
     # to the retention window by the caller via prune_old_entries).

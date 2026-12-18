@@ -524,6 +524,19 @@ def _report_json(result: dict) -> dict:
         "top_three_count": len(result["rank_result"]["top_three"]),
         "quick_hits_count": len(result["rank_result"]["quick_hits"]),
         "dropped_duplicates_count": len(result["rank_result"]["dropped_duplicates"]),
+        # Which item was dropped and what it matched, so a reviewer can tell
+        # a real duplicate from two different reports with templated wording.
+        "dropped_duplicates": [
+            {
+                "title": d["title"],
+                "source_key": d["source_key"],
+                "url": d["url"],
+                "matched_title": d["dedup"].get("matched_title"),
+                "match": d["dedup"].get("match"),
+                "similarity": d["dedup"].get("similarity"),
+            }
+            for d in result["rank_result"]["dropped_duplicates"]
+        ],
         "source_utilization": rank.summarize_source_utilization(result["rank_result"]),
         "pinned_count": len(result["pinned"]["pinned"]),
         "pinned_skipped_no_summary_count": len(result["pinned"]["skipped_no_summary"]),

@@ -49,6 +49,7 @@ lives in exactly one place.
 stdlib only, matching this repo's other reference tooling."""
 
 import os
+import re
 import sys
 from datetime import date
 
@@ -63,6 +64,35 @@ DEFAULT_DISCLOSURE_TEXT = (
 )
 
 
+# Word budgets for the spoken summary. The first real episode ran 24
+# minutes because quick hits read whole PubMed abstracts (214-446 words).
+# 3 x 120 + 7 x 60 = 780 words, about 7-8 minutes at the measured ~107 wpm.
+DEFAULT_TOP_STORY_MAX_WORDS = 120
+DEFAULT_QUICK_HIT_MAX_WORDS = 60
+
+# A sentence ends at . ! or ? followed by space and an uppercase letter,
+# digit, or opening quote/bracket, so "U.S. non-federal" stays whole.
+_SENTENCE_BREAK = re.compile(r"""(?<=[.!?])\s+(?=[A-Z0-9"“(\[])""")
+
+
+def _lead_sentences(text: str, max_words: int) -> str:
+    """The source's own leading sentences, whole, up to max_words. Always
+    at least the first sentence, even if it alone is longer: cutting
+    mid-sentence would put words in a different order than the source.
+    The result is a verbatim prefix of text (still facts only, no
+    model-written words); the full summary stays in the archive and
+    show notes."""
+    sentences = _SENTENCE_BREAK.split(text.strip())
+    kept, count = [], 0
+    for sentence in sentences:
+        words = len(sentence.split())
+        if kept and count + words > max_words:
+            break
+        kept.append(sentence)
+        count += words
+    return " ".join(kept)
+
+
 def _format_date_for_speech(iso_date: str) -> str:
     # "%-d" (no leading zero) is a glibc/BSD strftime extension, not a
     # portable one — formatting with "%d" and stripping a leading zero by
@@ -75,8 +105,10 @@ def _source_name(registry: dict, source_key: str) -> str:
     return source_registry.get_source(registry, source_key)["name"]
 
 
-def _render_story_text(item: dict, registry: dict) -> str:
-    return f"{item['title']}. {item['summary']} Source: {_source_name(registry, item['source_key'])}."
+def _render_story_text(item: dict, registry: dict, max_words: int | None = None) -> str:
+    summary = item["summary"] if max_words is None else _lead_sentences(item["summary"], max_words)
+    title = item["title"] if item["title"].endswith((".", "?", "!")) else f"{item['title']}."
+    return f"{title} {summary} Source: {_source_name(registry, item['source_key'])}."
 
 
 def _build_claim_index(pinned: dict) -> dict:
@@ -91,10 +123,10 @@ def _build_claim_index(pinned: dict) -> dict:
     return index
 
 
-def _story_segment(segment_type: str, item: dict, registry: dict, claim: dict) -> dict:
+def _story_segment(segment_type: str, item: dict, registry: dict, claim: dict, max_words: int | None = None) -> dict:
     return {
         "segment_type": segment_type,
-        "text": _render_story_text(item, registry),
+        "text": _render_story_text(item, registry, max_words),
         "canonical_id": item["canonical_id"],
         "claim_id": claim["claim_id"],
         "source_id": claim["source_id"],
@@ -112,6 +144,8 @@ def generate_script(
     run_date: str,
     show_name: str = "Healthcare AI Briefing",
     disclosure_text: str = DEFAULT_DISCLOSURE_TEXT,
+    top_story_max_words: int = DEFAULT_TOP_STORY_MAX_WORDS,
+    quick_hit_max_words: int = DEFAULT_QUICK_HIT_MAX_WORDS,
 ) -> dict:
     """rank_result is rank_stories()'s return value (only top_three and
     quick_hits are read here — not_selected/dropped_duplicates/store are
@@ -170,12 +204,12 @@ def generate_script(
     segments.append(_connective_segment("disclosure", disclosure_text))
 
     for item, claim in included_top_three:
-        segments.append(_story_segment("top_three_item", item, registry, claim))
+        segments.append(_story_segment("top_three_item", item, registry, claim, top_story_max_words))
 
     if included_quick_hits:
         segments.append(_connective_segment("quick_hits_transition", "Now, quick hits from across the industry."))
         for item, claim in included_quick_hits:
-            segments.append(_story_segment("quick_hits_item", item, registry, claim))
+            segments.append(_story_segment("quick_hits_item", item, registry, claim, quick_hit_max_words))
 
     segments.append(_connective_segment("outro", f"That's the {show_name} for {_format_date_for_speech(run_date)}. See you next time."))
 
