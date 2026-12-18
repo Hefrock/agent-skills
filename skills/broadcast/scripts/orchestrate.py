@@ -537,6 +537,12 @@ def _report_json(result: dict) -> dict:
             }
             for d in result["rank_result"]["dropped_duplicates"]
         ],
+        "already_aired_count": len(result["rank_result"].get("already_aired", [])),
+        "already_aired": [
+            {"title": a["title"], "source_key": a["source_key"], "url": a["url"], "matched_title": a["dedup"].get("matched_title"),
+             "first_seen_date": a["dedup"].get("first_seen_date")}
+            for a in result["rank_result"].get("already_aired", [])
+        ],
         "source_utilization": rank.summarize_source_utilization(result["rank_result"]),
         "pinned_count": len(result["pinned"]["pinned"]),
         "pinned_skipped_no_summary_count": len(result["pinned"]["skipped_no_summary"]),

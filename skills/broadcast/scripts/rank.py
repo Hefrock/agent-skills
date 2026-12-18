@@ -43,6 +43,9 @@ import source_registry  # noqa: E402
 
 DEFAULT_TOP_THREE_COUNT = 3
 DEFAULT_QUICK_HITS_COUNT = 7
+# At most this many top stories from one source. On 2026-12-18 all three
+# top stories were ONC blog posts. None lifts the limit.
+DEFAULT_TOP_THREE_PER_SOURCE = 1
 
 
 def rank_stories(
@@ -55,6 +58,7 @@ def rank_stories(
     quick_hits_count: int = DEFAULT_QUICK_HITS_COUNT,
     retention_days: int = dedup_store.DEFAULT_RETENTION_DAYS,
     similarity_threshold: float = dedup_store.DEFAULT_SIMILARITY_THRESHOLD,
+    top_three_per_source: int | None = DEFAULT_TOP_THREE_PER_SOURCE,
 ) -> dict:
     """items is a list of ingest.py-shaped normalized items (any source);
     embeddings[i] must be the pre-computed embedding for items[i] (same
@@ -73,8 +77,22 @@ def rank_stories(
         "quick_hits": [...],      # everything else selected, highest score first
         "not_selected": [...],    # considered, not a duplicate, but cut for space
         "dropped_duplicates": [...],  # same_day_duplicate — never shown, never selected
+        "already_aired": [...],   # matched a story that aired on an earlier day — never selected again
         "store": {...},           # updated store; caller must save_store() it
       }
+
+    Every selected story (top_three + quick_hits) is marked aired in the
+    returned store (aired_dates on its entry). A later run that matches an
+    aired entry, by canonical ID or by similarity, puts the item in
+    already_aired instead of selecting it again. Before this, a story only
+    seen (not selected) and a story that aired were the same to the store,
+    so ONC posts that stay in their feed for months led every episode. A
+    story seen but never selected can still air later. The aired mark
+    only persists if the caller saves the store, which the episode
+    workflow does only when an episode is published.
+
+    top_three_per_source caps how many top stories one source can supply;
+    the rest compete for quick hits.
 
     Every surviving item in top_three/quick_hits/not_selected carries the
     original ingest.py fields plus: canonical_id, relevance_score,
@@ -92,6 +110,8 @@ def rank_stories(
 
     same_day_entries: list[dict] = []
     dropped_duplicates: list[dict] = []
+    already_aired: list[dict] = []
+    aired_story_ids = {e["story_id"] for e in store["entries"] if e.get("aired_dates")}
     throughline_candidates: list[dict] = []
     broad_candidates: list[dict] = []
 
@@ -119,6 +139,13 @@ def rank_stories(
         if dedup_result["classification"] == "same_day_duplicate":
             dropped_duplicates.append(ranked_item)
             continue
+        if dedup_result["classification"] == "rolling_followup" and dedup_result["matched_story_id"] in aired_story_ids:
+            already_aired.append(ranked_item)
+            # Still in its feed: keep the aired entry from aging out of the
+            # retention window. No entry of its own is recorded, so a copy
+            # at another URL keeps matching the aired one.
+            store = dedup_store.touch(store, dedup_result["matched_story_id"], current_date)
+            continue
 
         same_day_entries.append({
             "story_id": dedup_store.story_id(canonical_id),
@@ -139,8 +166,17 @@ def rank_stories(
     sort_key = lambda x: (x["relevance_score"], x["published_date"])  # noqa: E731
 
     throughline_candidates.sort(key=sort_key, reverse=True)
-    top_three = throughline_candidates[:top_three_count]
-    overflow = throughline_candidates[top_three_count:]
+    top_three: list[dict] = []
+    per_source: dict[str, int] = {}
+    for candidate in throughline_candidates:
+        if len(top_three) == top_three_count:
+            break
+        if top_three_per_source is not None and per_source.get(candidate["source_key"], 0) >= top_three_per_source:
+            continue
+        top_three.append(candidate)
+        per_source[candidate["source_key"]] = per_source.get(candidate["source_key"], 0) + 1
+    top_ids = {x["canonical_id"] for x in top_three}
+    overflow = [x for x in throughline_candidates if x["canonical_id"] not in top_ids]
 
     quick_hits_pool = overflow + broad_candidates
     quick_hits_pool.sort(key=sort_key, reverse=True)
@@ -149,11 +185,15 @@ def rank_stories(
     selected_canonical_ids = {x["canonical_id"] for x in top_three} | {x["canonical_id"] for x in quick_hits}
     not_selected = [x for x in throughline_candidates + broad_candidates if x["canonical_id"] not in selected_canonical_ids]
 
+    for item in top_three + quick_hits:
+        store = dedup_store.mark_aired(store, item["canonical_id"], current_date)
+
     return {
         "top_three": top_three,
         "quick_hits": quick_hits,
         "not_selected": not_selected,
         "dropped_duplicates": dropped_duplicates,
+        "already_aired": already_aired,
         "store": store,
     }
 
@@ -197,6 +237,7 @@ def summarize_source_utilization(rank_result: dict) -> dict:
         return by_source.setdefault(source_key, {
             "candidates": 0, "selected_top_three": 0, "selected_quick_hits": 0,
             "selected_total": 0, "not_selected": 0, "dropped_duplicates": 0,
+            "already_aired": 0,
         })
 
     for item in rank_result["top_three"]:
@@ -218,6 +259,9 @@ def summarize_source_utilization(rank_result: dict) -> dict:
 
     for item in rank_result["dropped_duplicates"]:
         bucket(item["source_key"])["dropped_duplicates"] += 1
+
+    for item in rank_result.get("already_aired", []):
+        bucket(item["source_key"])["already_aired"] += 1
 
     for stats in by_source.values():
         stats["selection_rate"] = (stats["selected_total"] / stats["candidates"]) if stats["candidates"] else None

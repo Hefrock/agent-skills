@@ -186,6 +186,99 @@ class RankStoriesDedup(unittest.TestCase):
         self.assertEqual(result["quick_hits"][0]["dedup"]["days_since_first_seen"], 7)
 
 
+class RankStoriesNoRepeats(unittest.TestCase):
+    """A story that already aired is never selected again. Before this, the
+    same three ONC posts led the show on 12-18, 12-19 and 12-20 in a
+    simulation: they were tagged rolling_followup but still selected."""
+
+    def _items(self):
+        return [make_item(source_key="fda_guidance", title=f"FHIR guidance {i}", url=f"https://fda.gov/{i}") for i in range(2)]
+
+    def test_selected_stories_are_marked_aired_in_the_store(self):
+        result = rank.rank_stories(self._items(), [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        aired = [e for e in result["store"]["entries"] if e.get("aired_dates")]
+        self.assertEqual(len(aired), 2)
+        self.assertEqual(aired[0]["aired_dates"], ["2026-09-01"])
+
+    def test_an_aired_story_is_not_selected_the_next_day(self):
+        day1 = rank.rank_stories(self._items(), [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        day2 = rank.rank_stories(self._items(), [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, day1["store"], "2026-09-02")
+        self.assertEqual(day2["top_three"] + day2["quick_hits"], [])
+        self.assertEqual(sorted(x["title"] for x in day2["already_aired"]), ["FHIR guidance 0", "FHIR guidance 1"])
+        self.assertEqual(day2["not_selected"], [])
+
+    def test_a_story_seen_but_not_aired_can_still_air_later(self):
+        items = self._items()
+        day1 = rank.rank_stories(items, [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01",
+                                 top_three_count=1, quick_hits_count=0)
+        self.assertEqual(len(day1["not_selected"]), 1)
+        day2 = rank.rank_stories(items, [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, day1["store"], "2026-09-02")
+        self.assertEqual([x["title"] for x in day2["top_three"]], [day1["not_selected"][0]["title"]])
+
+    def test_a_different_url_for_an_aired_story_is_also_blocked(self):
+        day1 = rank.rank_stories([make_item(title="Agentic AI rule", url="https://a.com/1")], [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        day2 = rank.rank_stories([make_item(title="Agentic AI rule, again", url="https://b.com/2")], [vec(0.999, 0.001, 0)],
+                                 TEST_REGISTRY, day1["store"], "2026-09-02")
+        self.assertEqual(len(day2["already_aired"]), 1)
+
+    def test_a_post_that_stays_in_its_feed_never_airs_again(self):
+        # The store prunes entries not seen for 14 days. An aired story that
+        # is still in its feed must keep its entry alive, or it airs again
+        # on day 15. Checked over 30 days, with a similar copy at a second
+        # URL from day 2 on.
+        from datetime import date, timedelta
+        original = make_item(source_key="fda_guidance", title="FHIR guidance", url="https://fda.gov/1")
+        copy = make_item(source_key="stat_news", title="FHIR guidance, reposted", url="https://stat.com/1")
+        store = rank.rank_stories([original], [vec(1, 0, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")["store"]
+        for offset in range(1, 31):
+            day = (date(2026, 9, 1) + timedelta(days=offset)).isoformat()
+            r = rank.rank_stories([original, copy], [vec(1, 0, 0), vec(0.999, 0.001, 0)], TEST_REGISTRY, store, day)
+            self.assertEqual(r["top_three"] + r["quick_hits"], [], day)
+            store = r["store"]
+
+    def test_source_utilization_counts_already_aired(self):
+        day1 = rank.rank_stories(self._items(), [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        day2 = rank.rank_stories(self._items(), [vec(1, 0, 0), vec(0, 1, 0)], TEST_REGISTRY, day1["store"], "2026-09-02")
+        self.assertEqual(rank.summarize_source_utilization(day2)["fda_guidance"]["already_aired"], 2)
+
+
+class OncScoredLikeNews(unittest.TestCase):
+    """ONC's blog is commentary, not regulation: a 79-day-old post led the
+    12-18 draft because the regulatory floor (0.9) never let it decay."""
+
+    def test_onc_is_an_agency_blog_that_decays_like_news(self):
+        registry = source_registry.load_registry(os.path.join(HERE, "..", "config", "sources.json"))
+        onc = source_registry.get_source(registry, "onc_astp")
+        self.assertEqual(onc["category"], "agency_blog")
+        self.assertEqual(registry["categories"]["agency_blog"], {**registry["categories"]["agency_blog"], "authority_floor": 0.4, "half_life_days": 3})
+        old_onc = source_registry.score_source_item(registry, "onc_astp", 30)
+        yesterdays_news = source_registry.score_source_item(registry, "stat_news", 1)
+        self.assertLess(old_onc, yesterdays_news)
+
+    def test_real_regulators_keep_the_regulatory_floor(self):
+        registry = source_registry.load_registry(os.path.join(HERE, "..", "config", "sources.json"))
+        for key in ("fda_guidance", "regulations_gov", "fda_maude", "cms"):
+            self.assertEqual(source_registry.get_source(registry, key)["category"], "regulatory", key)
+
+
+class RankStoriesTopThreeSourceLimit(unittest.TestCase):
+    """At most one top story per source. On 12-18 all three were ONC posts."""
+
+    def test_one_top_story_per_source_by_default(self):
+        items = [make_item(source_key="fda_guidance", title=f"FHIR guidance {i}", url=f"https://fda.gov/{i}") for i in range(3)]
+        items.append(make_item(source_key="stat_news", title="FHIR news story", url="https://stat.com/1"))
+        embeddings = [vec(1, 0, 0, 0), vec(0, 1, 0, 0), vec(0, 0, 1, 0), vec(0, 0, 0, 1)]
+        result = rank.rank_stories(items, embeddings, TEST_REGISTRY, {"entries": []}, "2026-09-01")
+        self.assertEqual(sorted(x["source_key"] for x in result["top_three"]), ["fda_guidance", "stat_news"])
+        self.assertEqual(sum(1 for x in result["quick_hits"] if x["source_key"] == "fda_guidance"), 2)
+
+    def test_limit_can_be_lifted(self):
+        items = [make_item(source_key="fda_guidance", title=f"FHIR guidance {i}", url=f"https://fda.gov/{i}") for i in range(3)]
+        result = rank.rank_stories(items, [vec(1, 0, 0), vec(0, 1, 0), vec(0, 0, 1)], TEST_REGISTRY, {"entries": []}, "2026-09-01",
+                                   top_three_per_source=None)
+        self.assertEqual(len(result["top_three"]), 3)
+
+
 class RankStoriesStorePersistence(unittest.TestCase):
     def test_survivors_are_recorded_into_the_returned_store(self):
         items = [make_item(url="https://a.com/1", published_date="2026-09-01")]
@@ -255,7 +348,7 @@ class SummarizeSourceUtilization(unittest.TestCase):
         util = rank.summarize_source_utilization(result)
         self.assertEqual(util["fda_guidance"], {
             "candidates": 1, "selected_top_three": 1, "selected_quick_hits": 0,
-            "selected_total": 1, "not_selected": 0, "dropped_duplicates": 0, "selection_rate": 1.0,
+            "selected_total": 1, "not_selected": 0, "dropped_duplicates": 0, "already_aired": 0, "selection_rate": 1.0,
         })
 
     def test_quick_hits_item_counted_as_candidate_and_selected_quick_hits(self):
@@ -272,7 +365,7 @@ class SummarizeSourceUtilization(unittest.TestCase):
         util = rank.summarize_source_utilization(result)
         self.assertEqual(util["stat_news"], {
             "candidates": 1, "selected_top_three": 0, "selected_quick_hits": 0,
-            "selected_total": 0, "not_selected": 1, "dropped_duplicates": 0, "selection_rate": 0.0,
+            "selected_total": 0, "not_selected": 1, "dropped_duplicates": 0, "already_aired": 0, "selection_rate": 0.0,
         })
 
     def test_dropped_duplicate_counted_separately_not_as_a_candidate(self):

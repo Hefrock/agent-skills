@@ -135,7 +135,8 @@ def _render_story_text(item: dict, registry: dict, max_words: int | None = None)
     else:
         summary = _lead_sentences(item["summary"], max_words)
     title = item["title"] if item["title"].endswith((".", "?", "!")) else f"{item['title']}."
-    return f"{title} {summary} Source: {_source_name(registry, item['source_key'])}."
+    attribution = f"Published in {item['journal']}." if item.get("journal") else f"Source: {_source_name(registry, item['source_key'])}."
+    return f"{title} {summary} {attribution}"
 
 
 def _build_claim_index(pinned: dict) -> dict:
