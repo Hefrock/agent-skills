@@ -1151,6 +1151,18 @@ class LexicalDedup(unittest.TestCase):
         result = self._run(dedup_method="lexical")
         self.assertEqual(len(result["rank_result"]["dropped_duplicates"]), 1)
 
+    def test_report_lists_each_dropped_duplicate_and_what_it_matched(self):
+        result = self._run(dedup_method="lexical")
+        report = orchestrate._report_json(result)
+        self.assertEqual(report["dropped_duplicates_count"], 1)
+        [row] = report["dropped_duplicates"]
+        self.assertEqual(row["source_key"], "stat_news")
+        self.assertEqual(row["url"], "https://statnews.com/b")
+        self.assertEqual(row["title"], "Hospital adopts new scheduling software")
+        self.assertEqual(row["matched_title"], "Hospital adopts new scheduling software")
+        self.assertEqual(row["match"], "similarity")
+        self.assertGreaterEqual(row["similarity"], 0.8)
+
     def test_dry_run_estimates_no_embedding_calls_for_lexical(self):
         result = self._run(dedup_method="lexical", dry_run=True)
         self.assertEqual(result["embed_calls_estimate"], 0)

@@ -137,6 +137,18 @@ class Classify(unittest.TestCase):
         result = dedup_store.classify_story("url:bbb", "Outlet B's slightly different headline", vec(0.999, 0.001, 0), self.store, "2026-09-01", same_day_entries=same_day)
         self.assertEqual(result["classification"], "same_day_duplicate")
 
+    def test_same_day_duplicate_says_it_matched_by_canonical_id(self):
+        same_day = [{"story_id": "s1", "canonical_id": "doi:10.1/a", "title": "Title A", "embedding": vec(0, 1, 0)}]
+        result = dedup_store.classify_story("doi:10.1/a", "Title A", vec(1, 0, 0), self.store, "2026-09-01", same_day_entries=same_day)
+        self.assertEqual(result["match"], "canonical_id")
+        self.assertIsNone(result["similarity"])
+
+    def test_same_day_duplicate_says_it_matched_by_similarity_and_how_closely(self):
+        same_day = [{"story_id": "s1", "canonical_id": "url:aaa", "title": "A", "embedding": vec(1, 0, 0)}]
+        result = dedup_store.classify_story("url:bbb", "B", vec(0.999, 0.001, 0), self.store, "2026-09-01", same_day_entries=same_day)
+        self.assertEqual(result["match"], "similarity")
+        self.assertAlmostEqual(result["similarity"], 1.0, places=3)
+
     def test_same_day_below_threshold_is_new(self):
         same_day = [{"story_id": "s1", "canonical_id": "url:aaa", "title": "Unrelated story", "embedding": vec(1, 0, 0)}]
         result = dedup_store.classify_story("url:bbb", "A different story entirely", vec(0, 1, 0), self.store, "2026-09-01", same_day_entries=same_day)

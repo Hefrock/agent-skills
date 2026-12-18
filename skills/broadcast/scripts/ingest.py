@@ -198,6 +198,23 @@ def _parse_pubmed_date(block: str) -> str | None:
         return date(year, month, 1).isoformat()  # e.g. a nonexistent day for that month
 
 
+def _xml_field_text(raw: str) -> str:
+    """Plain text from a regex-captured XML field (PubMed, arXiv): strip
+    real markup tags FIRST, then decode entities, and never strip again.
+    PubMed abstracts arrive entity-escaped, often twice ("P&amp;lt;.001",
+    "Migr&amp;#xe4;ne"), and the first real episode read those aloud.
+    Decoding repeats until the text stops changing (at most 3 passes).
+    Unlike _clean_html_text() for RSS, nothing is stripped after decoding:
+    a decoded "n<5 ... n>10" would otherwise look like a tag and be eaten."""
+    text = re.sub(r"<[^>]+>", "", raw)
+    for _ in range(3):
+        decoded = html.unescape(text)
+        if decoded == text:
+            break
+        text = decoded
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def parse_pubmed_efetch_xml(xml: str) -> list[dict]:
     articles = re.findall(r"<PubmedArticle>.*?</PubmedArticle>", xml, re.DOTALL)
     items = []
@@ -208,10 +225,10 @@ def parse_pubmed_efetch_xml(xml: str) -> list[dict]:
             continue  # malformed record — skip it rather than crash the whole batch
 
         pmid = pmid_match.group(1)
-        title = re.sub(r"<[^>]+>", "", title_match.group(1)).strip()
+        title = _xml_field_text(title_match.group(1))
 
         abstract_parts = re.findall(r"<AbstractText[^>]*>(.*?)</AbstractText>", article, re.DOTALL)
-        summary = " ".join(re.sub(r"<[^>]+>", "", p).strip() for p in abstract_parts)
+        summary = " ".join(_xml_field_text(p) for p in abstract_parts).strip()
 
         # Prefer the electronic ArticleDate (when a preprint-style dated
         # e-pub exists); fall back to the Journal/JournalIssue PubDate.
@@ -267,8 +284,8 @@ def parse_arxiv_atom_xml(xml: str) -> list[dict]:
             continue  # malformed entry — skip it rather than crash the whole batch
 
         arxiv_url = id_match.group(1).strip()
-        title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", title_match.group(1))).strip()
-        summary = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", summary_match.group(1))).strip() if summary_match else ""
+        title = _xml_field_text(title_match.group(1))
+        summary = _xml_field_text(summary_match.group(1)) if summary_match else ""
 
         items.append(normalize_item(
             source_key="arxiv",
@@ -321,6 +338,19 @@ def _clean_html_text(raw: str) -> str:
     text = html.unescape(text)
     text = re.sub(r"<[^>]+>", " ", text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+_WORDPRESS_FOOTER = re.compile(r"\s*The post .+? appeared first on .+?\s*\.?\s*$")
+_TRAILING_BRACKETED_ELLIPSIS = re.compile(r"\s*\[(?:…|\.\.\.)\]\s*$")
+
+
+def _strip_feed_boilerplate(summary: str) -> str:
+    """WordPress feeds (onc_astp, hit_consultant) end every excerpt with
+    "[…] The post <title> appeared first on <blog>." The first real
+    episode read that footer aloud three times. Remove the footer (only
+    at the very end), then turn a trailing "[…]" into a plain "…"."""
+    summary = _WORDPRESS_FOOTER.sub("", summary)
+    return _TRAILING_BRACKETED_ELLIPSIS.sub("…", summary).strip()
 
 
 def _parse_rss_pubdate(raw: str) -> str | None:
@@ -398,7 +428,7 @@ def parse_rss_xml(xml: str, source_key: str) -> list[dict]:
             url = _clean_html_text(link_raw)
 
         description_match = re.search(r"<description>(.*?)</description>", item_xml, re.DOTALL)
-        summary = _clean_html_text(description_match.group(1)) if description_match else ""
+        summary = _strip_feed_boilerplate(_clean_html_text(description_match.group(1))) if description_match else ""
 
         items.append(normalize_item(
             source_key=source_key,

@@ -211,6 +211,36 @@ ARXIV_FIXTURE_MALFORMED_ENTRY = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
+class PubmedAndArxivEntities(unittest.TestCase):
+    """The first real episode read "&lt;" and "&#xe4;" aloud: PubMed's
+    abstracts arrive entity-escaped (often twice), and the regex parser
+    never decoded them."""
+
+    def _pubmed(self, title, abstract):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace(
+            "FHIR-based interoperability framework for clinical decision support", title
+        ).replace("This study evaluates a FHIR-based framework for real-time CDS integration.", abstract)
+        return ingest.parse_pubmed_efetch_xml(xml)[0]
+
+    def test_double_escaped_entities_are_decoded(self):
+        item = self._pubmed("Migr&amp;#xe4;ne &amp;amp; AI", "Effect (P&amp;lt;.001) in the Migr&amp;#xe4;ne App, AUC&amp;#x2009;=&amp;#x2009;0.74.")
+        self.assertEqual(item["title"], "Migräne & AI")
+        self.assertEqual(item["summary"], "Effect (P<.001) in the Migräne App, AUC = 0.74.")
+
+    def test_decoded_angle_brackets_do_not_eat_the_text_between_them(self):
+        item = self._pubmed("T", "Patients with n&amp;lt;5 visits and n&amp;gt;10 visits.")
+        self.assertEqual(item["summary"], "Patients with n<5 visits and n>10 visits.")
+
+    def test_real_markup_inside_an_abstract_is_still_stripped(self):
+        item = self._pubmed("T", "A <i>FHIR</i> study of H<sub>2</sub>O.")
+        self.assertEqual(item["summary"], "A FHIR study of H2O.")
+
+    def test_arxiv_entities_are_decoded(self):
+        xml = ARXIV_FIXTURE.replace("FHIR-backed benchmark", "FHIR-backed benchmark (p &amp;lt; 0.05, R&amp;amp;D)", 1)
+        item = ingest.parse_arxiv_atom_xml(xml)[0]
+        self.assertIn("(p < 0.05, R&D)", item["summary"])
+
+
 class ParseArxivAtomXml(unittest.TestCase):
     def test_extracts_two_entries(self):
         items = ingest.parse_arxiv_atom_xml(ARXIV_FIXTURE)
@@ -410,7 +440,27 @@ class ParseRssXml(unittest.TestCase):
             items[0]["url"],
             "https://healthit.gov/blog/interoperability/nine-teams-one-mission-meet-the-ehignite-phase-1-winners/",
         )
-        self.assertIn("appeared first on ONC Blog", items[0]["summary"])
+        # The WordPress "The post ... appeared first on ..." footer is
+        # stripped: it was read aloud in the first real episode.
+        self.assertEqual(items[0]["summary"], "What started as a challenge to tame unwieldy single patient EHI exports…")
+
+    def test_wordpress_footer_and_bracketed_ellipsis_removed_in_the_real_shape(self):
+        # Exact shape from the 2026-12-18 draft: "[…]" then the footer, whose
+        # link tag left a space before the final period.
+        xml = RSS_FIXTURE_ONC_ASTP_SHAPE.replace(
+            "exports&#8230; The post Nine Teams, One Mission appeared first on ONC Blog.",
+            'exports, according to a [&#8230;] The post <a href="https://healthit.gov/x">Nine Teams. One Mission</a> appeared first on <a href="https://healthit.gov">ONC Blog</a>.',
+        )
+        items = ingest.parse_rss_xml(xml, source_key="onc_astp")
+        self.assertEqual(items[0]["summary"], "What started as a challenge to tame unwieldy single patient EHI exports, according to a…")
+
+    def test_text_mentioning_a_post_mid_sentence_is_kept(self):
+        xml = RSS_FIXTURE_ONC_ASTP_SHAPE.replace(
+            "exports&#8230; The post Nine Teams, One Mission appeared first on ONC Blog.",
+            "exports. The post office is closed.",
+        )
+        items = ingest.parse_rss_xml(xml, source_key="onc_astp")
+        self.assertTrue(items[0]["summary"].endswith("The post office is closed."))
 
     def test_hit_consultant_shaped_feed_produces_an_item(self):
         # Regression coverage for the real WordPress shape confirmed on
