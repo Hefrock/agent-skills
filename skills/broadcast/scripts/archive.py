@@ -77,6 +77,9 @@ def build_archive_entries(rank_result: dict, pinned: dict, registry: dict, run_d
                 "canonical_id": item["canonical_id"],
                 "relevance_score": item["relevance_score"],
                 **_identifier_fields(claim["source_id"]),
+                # Ingest records both identifiers when the source has them
+                # (a PubMed paper's DOI, not only its PMID).
+                **{key: item[key] for key in ("pmid", "doi") if item.get(key)},
             })
     return entries
 

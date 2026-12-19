@@ -638,7 +638,15 @@ class CleanHtmlText(unittest.TestCase):
         # markup ("&lt;p&gt;...&lt;/p&gt;", not literal "<p>...</p>") — the
         # tag-strip pass has to run again after unescaping reveals them.
         raw = "&lt;p&gt;Cancer &amp;amp; AI&lt;/p&gt;&lt;p&gt;research&lt;/p&gt;"
-        self.assertEqual(ingest._clean_html_text(raw), "Cancer &amp; AI research")
+        self.assertEqual(ingest._clean_html_text(raw), "Cancer & AI research")
+
+    def test_double_encoded_nbsp_is_not_read_aloud(self):
+        # The 2026-12-19 draft read cms.gov's "Medicare&nbsp;Drug" aloud.
+        raw = "Medicare&amp;nbsp;Drug&amp;nbsp;Price Negotiation"
+        self.assertEqual(ingest._clean_html_text(raw), "Medicare Drug Price Negotiation")
+
+    def test_decoding_stops_after_three_passes(self):
+        self.assertEqual(ingest._clean_html_text("A &amp;amp;amp;amp; B"), "A &amp; B")
 
 
 class RecoverLinkFromCorruptedField(unittest.TestCase):
@@ -738,7 +746,42 @@ MEDRXIV_FIXTURE_NO_ABSTRACT = {
 }
 
 
+class PubmedIdentifiers(unittest.TestCase):
+    """Both PMID and DOI are kept for the show notes; the PMID stays the
+    dedup id so papers already aired don't look new."""
+
+    def test_pmid_and_doi_from_elocation_id(self):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace(
+            "<Article>", '<Article>\n<ELocationID EIdType="doi" ValidYN="Y">10.2196/12345</ELocationID>', 1)
+        item = ingest.parse_pubmed_efetch_xml(xml)[0]
+        self.assertEqual(item["doi"], "10.2196/12345")
+        self.assertEqual(item["id_hint"], f"pmid:{item['pmid']}")
+        self.assertTrue(item["url"].endswith(item["pmid"]))
+
+    def test_doi_from_article_id_list_when_no_elocation_id(self):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace(
+            "</PubmedArticle>",
+            '<PubmedData><ArticleIdList><ArticleId IdType="pubmed">1</ArticleId>'
+            '<ArticleId IdType="doi">10.1000/own</ArticleId></ArticleIdList></PubmedData></PubmedArticle>', 1)
+        self.assertEqual(ingest.parse_pubmed_efetch_xml(xml)[0]["doi"], "10.1000/own")
+
+    def test_a_cited_references_doi_is_not_taken(self):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace(
+            "</PubmedArticle>",
+            '<PubmedData><ReferenceList><Reference><ArticleIdList>'
+            '<ArticleId IdType="doi">10.1000/cited</ArticleId></ArticleIdList></Reference></ReferenceList>'
+            '</PubmedData></PubmedArticle>', 1)
+        item = ingest.parse_pubmed_efetch_xml(xml)[0]
+        self.assertNotIn("doi", item)
+        self.assertIn("pmid", item)
+
+
 class ParseMedrxivJson(unittest.TestCase):
+    def test_doi_is_kept_as_a_field(self):
+        items = ingest.parse_medrxiv_json(MEDRXIV_FIXTURE)
+        self.assertEqual(items[0]["doi"], "10.1101/2026.08.15.26000001")
+        self.assertNotIn("pmid", items[0])
+
     def test_extracts_two_items(self):
         items = ingest.parse_medrxiv_json(MEDRXIV_FIXTURE)
         self.assertEqual(len(items), 2)

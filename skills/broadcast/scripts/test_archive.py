@@ -84,6 +84,15 @@ class BuildArchiveEntries(unittest.TestCase):
         self.assertNotIn("doi", by_id["url:abc"])
         self.assertNotIn("pmid", by_id["url:abc"])
 
+    def test_item_identifiers_add_the_doi_to_a_pmid_keyed_paper(self):
+        a = dict(self.a, pmid="111", doi="10.1000/a")
+        entries = archive.build_archive_entries({"top_three": [a], "quick_hits": []}, make_pinned([(a, "pmid:111")]),
+                                                REGISTRY, "2026-09-08")
+        self.assertEqual((entries[0]["id_type"], entries[0]["pmid"], entries[0]["doi"]), ("pmid", "111", "10.1000/a"))
+        md = archive.render_markdown(entries, "2026-09-08")
+        self.assertIn("**DOI:** 10.1000/a", md)
+        self.assertIn("**PMID:** 111", md)
+
     def test_story_without_a_pinned_claim_is_left_out(self):
         pinned = make_pinned([(self.a, "pmid:111")])
         entries = archive.build_archive_entries(self.rank_result, pinned, REGISTRY, "2026-09-08")
