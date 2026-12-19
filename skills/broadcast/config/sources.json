@@ -18,11 +18,13 @@
     "agency_blog": {
       "authority_floor": 0.4,
       "half_life_days": 3,
+      "require_topic_match": true,
       "note": "ONC/ASTP's blog. A government source, but commentary rather than a rule or guidance, so it decays like news. Moved out of 'regulatory' after the first real draft (2026-12-18): with the 0.9 floor, posts from late September and November led the episode over fresh news."
     },
     "industry_press": {
       "authority_floor": 0.4,
       "half_life_days": 3,
+      "require_topic_match": true,
       "note": "STAT News, Fierce Healthcare, HIT Consultant. Same treatment as preprint — timely but not authoritative on its own; a claim from here should usually be corroborated, not cited standalone."
     }
   },
@@ -106,6 +108,8 @@
       "feed_url_verified_note": "Replacement for healthcare_it_news (removed — permanently WAF-blocked, no viable RSS alternative found). Picked via a SWOT comparison against Healthcare Dive: closest scope match to what Healthcare IT News actually covered, and a smaller independent site, matching this registry's own empirical pattern (onc_astp, the simplest WordPress feed, worked with zero code changes; larger publisher-network properties have needed real fixes or failed outright). Healthcare Dive was passed over because a third-party scraping guide names healthcaredive.com as an example of a Cloudflare-protected site. Verified 2026-09-03: the user fetched https://hitconsultant.net/feed directly and supplied the real response, run through ingest.parse_rss_xml() here — 4/4 items parsed cleanly: correct HTML-entity decoding ('M&#038;A' -> 'M&A'), clean HTML-stripped summaries (the description CDATA's '<a>...Read More</a>' anchor correctly reduced to plain text), uncorrupted URLs, and standard RFC-822 pubDates parsed with zero special-casing needed (as clean as onc_astp; unlike fierce_healthcare/cms, which both needed real date-format fixes). Confirms this pipeline's own parser handles this feed correctly. The one thing this doesn't confirm is fetch_rss()'s own live HTTP call (with its browser-like User-Agent) succeeding end-to-end from this pipeline's actual runtime — worth a real live_smoke_test.py/orchestrate.py run to close that last gap, but the content-correctness risk this flag exists to track is real and satisfied."
     }
   ],
+  "ai_topic_terms": ["ai", "artificial intelligence", "machine learning", "deep learning", "llm", "large language model", "language model", "genai", "chatbot", "chatgpt", "gpt", "algorithm", "agentic", "neural network", "natural language processing", "nlp", "computer vision", "predictive model", "predictive analytics"],
+  "ai_topic_terms_note": "Used only for categories with require_topic_match (industry_press, agency_blog): those feeds cover all of health, and the 2026-12-18 draft read STAT stories on Hawaii cancer travel, sunscreen and mental-health billing. An item passes with any of these as a whole word (plural s allowed, 'A.I.' counts) or any throughline keyword. Research sources are not checked: their queries already require AI terms. A working default; 'algorithm' will let in some non-AI items.",
   "throughline_keywords": [
     "fhir",
     "clinical decision support",

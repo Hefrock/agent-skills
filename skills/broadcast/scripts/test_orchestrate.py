@@ -733,8 +733,9 @@ class ReportJson(RunEpisodeWiring):
         self.assertIn("pubmed", util)
         self.assertIn("stat_news", util)
         self.assertEqual(util["pubmed"]["selected_top_three"], 1)
-        # Not a keyword story, but fresh enough to fill an empty top slot.
-        self.assertEqual(util["stat_news"]["selected_top_three"], 1)
+        # STAT news with no AI term or keyword: off topic for this show.
+        self.assertEqual(util["stat_news"]["off_topic"], 1)
+        self.assertEqual(util["stat_news"]["selected_total"], 0)
         # A source that never appeared in this run's fake_fetch_fn output
         # (e.g. arxiv) has no entry at all — see summarize_source_utilization's
         # own docstring for why this isn't faked as a zero-candidates row.
@@ -1169,13 +1170,22 @@ class LexicalDedup(unittest.TestCase):
         second = orchestrate.run_episode("2026-09-03", self.registry, first["rank_result"]["store"], FakeEvidenceClient(), None,
                                          fetch_fn=self._fetch, text_only=True, dedup_method="lexical")
         report = orchestrate._report_json(second)
-        # 3: both stories, plus the second URL of the syndicated one (it
-        # matches the aired story by similarity, so it is blocked too).
-        self.assertEqual(report["already_aired_count"], 3)
-        self.assertEqual(sorted(r["title"] for r in report["already_aired"]),
-                         ["FHIR interoperability advances clinical decision support",
-                          "Hospital adopts new scheduling software", "Hospital adopts new scheduling software"])
+        # Only the PubMed story aired on day 1: the STAT story has no AI term
+        # or keyword, so it is off topic on both days and never airs.
+        # (A copy at a second URL being blocked as aired is covered in
+        # test_rank.RankStoriesNoRepeats.)
+        self.assertEqual(report["already_aired_count"], 1)
+        self.assertEqual([r["title"] for r in report["already_aired"]],
+                         ["FHIR interoperability advances clinical decision support"])
         self.assertEqual(report["top_three_count"] + report["quick_hits_count"], 0)
+
+    def test_report_counts_and_lists_off_topic_stories(self):
+        result = self._run(dedup_method="lexical")
+        report = orchestrate._report_json(result)
+        # "Hospital adopts new scheduling software" is STAT news with no AI
+        # term or keyword; its second URL is dropped as a duplicate first.
+        self.assertEqual(report["off_topic_count"], 1)
+        self.assertEqual(report["off_topic"][0]["title"], "Hospital adopts new scheduling software")
 
     def test_dry_run_estimates_no_embedding_calls_for_lexical(self):
         result = self._run(dedup_method="lexical", dry_run=True)

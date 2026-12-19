@@ -330,6 +330,60 @@ class RankStoriesTopStoryQualification(unittest.TestCase):
         self.assertEqual(len(result["top_three"]), 1)
 
 
+TOPIC_REGISTRY = {
+    "categories": {
+        "regulatory": {"authority_floor": 0.9, "half_life_days": 30},
+        "industry_press": {"authority_floor": 0.4, "half_life_days": 3, "require_topic_match": True},
+    },
+    "sources": TEST_REGISTRY["sources"],
+    "throughline_keywords": ["fhir", "agentic"],
+    "ai_topic_terms": ["ai", "machine learning"],
+}
+
+
+class RankStoriesTopicCheck(unittest.TestCase):
+    def test_news_without_an_ai_term_or_keyword_is_off_topic(self):
+        items = [make_item(source_key="stat_news", title="Sunscreen scare spreads", url="https://stat.com/1"),
+                 make_item(source_key="stat_news", title="Hospitals try AI scribes", url="https://stat.com/2")]
+        result = rank.rank_stories(items, [vec(1, 0), vec(0, 1)], TOPIC_REGISTRY, {"entries": []}, "2026-09-01")
+        selected = [x["title"] for x in result["top_three"] + result["quick_hits"]]
+        self.assertEqual(selected, ["Hospitals try AI scribes"])
+        self.assertEqual([x["title"] for x in result["off_topic"]], ["Sunscreen scare spreads"])
+        self.assertEqual(rank.summarize_source_utilization(result)["stat_news"]["off_topic"], 1)
+
+    def test_categories_without_the_flag_are_not_checked(self):
+        items = [make_item(source_key="fda_guidance", title="Device labeling guidance", url="https://fda.gov/1")]
+        result = rank.rank_stories(items, [vec(1, 0)], TOPIC_REGISTRY, {"entries": []}, "2026-09-01")
+        self.assertEqual(len(result["top_three"] + result["quick_hits"]), 1)
+        self.assertEqual(result["off_topic"], [])
+
+    def test_off_topic_items_are_not_marked_aired_or_selected_later(self):
+        items = [make_item(source_key="stat_news", title="Sunscreen scare spreads", url="https://stat.com/1")]
+        result = rank.rank_stories(items, [vec(1, 0)], TOPIC_REGISTRY, {"entries": []}, "2026-09-01")
+        self.assertFalse(any(e.get("aired_dates") for e in result["store"]["entries"]))
+
+
+class RankStoriesQuickHitsSourceLimit(unittest.TestCase):
+    """6 of 7 quick hits in the 2026-12-18 draft were STAT: same-day news
+    scores 1.0, a day-old paper 0.998."""
+
+    def test_at_most_two_quick_hits_per_source_by_default(self):
+        items = [make_item(source_key="stat_news", title=f"News {i}", url=f"https://stat.com/{i}") for i in range(5)]
+        items.append(make_item(source_key="fda_guidance", title="Guidance", url="https://fda.gov/1", published_date="2026-08-31"))
+        result = rank.rank_stories(items, [vec(*(1 if j == i else 0 for j in range(6))) for i in range(6)], TEST_REGISTRY,
+                                   {"entries": []}, "2026-09-01", top_three_count=0)
+        sources = [x["source_key"] for x in result["quick_hits"]]
+        self.assertEqual(sources.count("stat_news"), 2)
+        self.assertIn("fda_guidance", sources)
+        self.assertEqual(len(result["not_selected"]), 3)
+
+    def test_limit_can_be_lifted(self):
+        items = [make_item(source_key="stat_news", title=f"News {i}", url=f"https://stat.com/{i}") for i in range(5)]
+        result = rank.rank_stories(items, [vec(*(1 if j == i else 0 for j in range(5))) for i in range(5)], TEST_REGISTRY,
+                                   {"entries": []}, "2026-09-01", top_three_count=0, quick_hits_per_source=None)
+        self.assertEqual(len(result["quick_hits"]), 5)
+
+
 class RankStoriesStorePersistence(unittest.TestCase):
     def test_survivors_are_recorded_into_the_returned_store(self):
         items = [make_item(url="https://a.com/1", published_date="2026-09-01")]
@@ -381,7 +435,8 @@ class RankStoriesRealConfig(unittest.TestCase):
         registry = source_registry.load_registry(os.path.join(HERE, "..", "config", "sources.json"))
         items = [
             make_item(source_key="fda_guidance", title="Clinical AI assurance framework guidance", url="https://fda.gov/1", published_date="2026-09-01"),
-            make_item(source_key="stat_news", title="Hospitals adopt new billing software", url="https://statnews.com/1", published_date="2026-09-01"),
+            # An AI term, so it passes the news topic check in the real config.
+            make_item(source_key="stat_news", title="Hospitals adopt new AI billing software", url="https://statnews.com/1", published_date="2026-09-01"),
         ]
         result = rank.rank_stories(items, [vec(1, 0, 0), vec(0, 1, 0)], registry, {"entries": []}, "2026-09-01")
         # "clinical ai assurance" is a real throughline keyword, so the FDA
@@ -402,7 +457,7 @@ class SummarizeSourceUtilization(unittest.TestCase):
         util = rank.summarize_source_utilization(result)
         self.assertEqual(util["fda_guidance"], {
             "candidates": 1, "selected_top_three": 1, "selected_quick_hits": 0,
-            "selected_total": 1, "not_selected": 0, "dropped_duplicates": 0, "already_aired": 0, "selection_rate": 1.0,
+            "selected_total": 1, "not_selected": 0, "dropped_duplicates": 0, "already_aired": 0, "off_topic": 0, "selection_rate": 1.0,
         })
 
     def test_quick_hits_item_counted_as_candidate_and_selected_quick_hits(self):
@@ -419,7 +474,7 @@ class SummarizeSourceUtilization(unittest.TestCase):
         util = rank.summarize_source_utilization(result)
         self.assertEqual(util["stat_news"], {
             "candidates": 1, "selected_top_three": 0, "selected_quick_hits": 0,
-            "selected_total": 0, "not_selected": 1, "dropped_duplicates": 0, "already_aired": 0, "selection_rate": 0.0,
+            "selected_total": 0, "not_selected": 1, "dropped_duplicates": 0, "already_aired": 0, "off_topic": 0, "selection_rate": 0.0,
         })
 
     def test_dropped_duplicate_counted_separately_not_as_a_candidate(self):
