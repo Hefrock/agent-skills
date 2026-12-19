@@ -110,8 +110,8 @@ def rank_stories(
     stories are returned in score order. Everything not chosen competes
     for quick hits, at most quick_hits_per_source per source.
 
-    Items from a category flagged require_topic_match (news, the ONC blog)
-    must match the show's topic (source_registry.matches_show_topic: an AI
+    Items from every source not opted out of require_topic_match in
+    config/sources.json must match the show's topic (source_registry.matches_show_topic: an AI
     term or a throughline keyword) or go to off_topic. The check runs after
     duplicate detection, so a syndicated copy of an off-topic story is
     still reported as a duplicate; off-topic items are not recorded in
@@ -177,7 +177,7 @@ def rank_stories(
             "title": item["title"],
             "embedding": embedding,
         })
-        if source_registry.category_requires_topic_match(registry, item["source_key"]) and not source_registry.matches_show_topic(
+        if source_registry.source_requires_topic_match(registry, item["source_key"]) and not source_registry.matches_show_topic(
             f"{item['title']} {item['summary']}", registry
         ):
             off_topic.append(ranked_item)

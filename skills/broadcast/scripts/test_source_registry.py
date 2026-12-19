@@ -225,9 +225,21 @@ class MatchesShowTopic(unittest.TestCase):
         self.assertTrue(self._m("Hospitals deploy chatbots and LLMs."))
         self.assertTrue(self._m("A machine-learning model and an A.I. tool."))
 
-    def test_categories_that_require_a_topic_match(self):
-        required = {name for name, c in self.registry["categories"].items() if c.get("require_topic_match")}
-        self.assertEqual(required, {"industry_press", "agency_blog"})
+    def test_only_ai_scoped_queries_and_onc_skip_the_topic_check(self):
+        exempt = {s["key"] for s in self.registry["sources"]
+                  if not source_registry.source_requires_topic_match(self.registry, s["key"])}
+        self.assertEqual(exempt, {"pubmed", "arxiv", "fda_maude", "onc_astp"})
+
+    def test_topic_check_is_on_by_default(self):
+        registry = {"categories": {"c": {"authority_floor": 0.5, "half_life_days": 1}},
+                    "sources": [{"key": "new_feed", "name": "New", "category": "c"}]}
+        self.assertTrue(source_registry.source_requires_topic_match(registry, "new_feed"))
+
+    def test_non_boolean_flag_is_rejected(self):
+        registry = {"categories": {"c": {"authority_floor": 0.5, "half_life_days": 1}},
+                    "sources": [{"key": "new_feed", "name": "New", "category": "c", "require_topic_match": "no"}]}
+        with self.assertRaises(source_registry.RegistryValidationError):
+            source_registry.validate_registry(registry)
 
 
 class ClassifyTopicScope(unittest.TestCase):

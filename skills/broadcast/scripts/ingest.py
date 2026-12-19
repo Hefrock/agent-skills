@@ -148,7 +148,7 @@ _MONTH_NAMES = {
 
 
 def normalize_item(source_key: str, title: str, url: str, published_date: str, summary: str, id_hint: str | None = None,
-                   journal: str | None = None) -> dict:
+                   journal: str | None = None, pmid: str | None = None, doi: str | None = None) -> dict:
     """The common shape every adapter produces. published_date must be an
     ISO YYYY-MM-DD string — every downstream consumer (source_registry's
     age-based scoring, dedup_store's date comparisons) assumes that format
@@ -163,9 +163,17 @@ def normalize_item(source_key: str, title: str, url: str, published_date: str, s
         "published_date": published_date,
         "summary": summary.strip(),
     }
-    # Only PubMed has a journal; other sources' items keep the original shape.
+    # Only PubMed has a journal, and only PubMed and medRxiv carry a PMID or
+    # DOI; other sources' items keep the original shape. Both identifiers
+    # are kept for the show notes (archive.py) whenever the source has them;
+    # id_hint stays the one used for dedup, so a PubMed paper's canonical
+    # id is still its PMID and nothing already aired looks new.
     if journal:
         item["journal"] = journal.strip()
+    if pmid:
+        item["pmid"] = pmid.strip()
+    if doi:
+        item["doi"] = doi.strip()
     return item
 
 
@@ -220,6 +228,23 @@ def _xml_field_text(raw: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+_PUBMED_ELOCATION_DOI = re.compile(r'<ELocationID[^>]*EIdType="doi"[^>]*>(.*?)</ELocationID>', re.DOTALL)
+_PUBMED_ARTICLE_ID_DOI = re.compile(r'<ArticleId[^>]*IdType="doi"[^>]*>(.*?)</ArticleId>', re.DOTALL)
+
+
+def _pubmed_doi(article: str) -> str | None:
+    """The article's own DOI: <Article><ELocationID EIdType="doi"> first,
+    then <PubmedData><ArticleIdList>. Only the part before <ReferenceList>
+    is searched, because each cited reference carries its own
+    <ArticleIdList> with the cited paper's DOI."""
+    own_record = article.split("<ReferenceList", 1)[0]
+    match = _PUBMED_ELOCATION_DOI.search(own_record) or _PUBMED_ARTICLE_ID_DOI.search(own_record)
+    if not match:
+        return None
+    doi = _xml_field_text(match.group(1))
+    return doi or None
+
+
 def parse_pubmed_efetch_xml(xml: str) -> list[dict]:
     articles = re.findall(r"<PubmedArticle>.*?</PubmedArticle>", xml, re.DOTALL)
     items = []
@@ -238,6 +263,8 @@ def parse_pubmed_efetch_xml(xml: str) -> list[dict]:
         journal_block = re.search(r"<Journal>(.*?)</Journal>", article, re.DOTALL)
         journal_title = re.search(r"<Title>(.*?)</Title>", journal_block.group(1), re.DOTALL) if journal_block else None
         journal = _xml_field_text(journal_title.group(1)) if journal_title else None
+
+        doi = _pubmed_doi(article)
 
         abstract_parts = re.findall(r"<AbstractText[^>]*>(.*?)</AbstractText>", article, re.DOTALL)
         summary = " ".join(_xml_field_text(p) for p in abstract_parts).strip()
@@ -259,6 +286,8 @@ def parse_pubmed_efetch_xml(xml: str) -> list[dict]:
             summary=summary,
             id_hint=f"pmid:{pmid}",
             journal=journal,
+            pmid=pmid,
+            doi=doi,
         ))
     return items
 
@@ -348,8 +377,15 @@ def _clean_html_text(raw: str) -> str:
     if cdata_match:
         text = cdata_match.group(1)
     text = re.sub(r"<[^>]+>", " ", text)
-    text = html.unescape(text)
-    text = re.sub(r"<[^>]+>", " ", text)
+    # cms.gov sometimes encodes twice: "&amp;nbsp;" decodes once to a
+    # literal "&nbsp;", which the 2026-12-19 draft read aloud. Decode until
+    # the text stops changing (at most 3 passes), stripping revealed tags
+    # after each pass.
+    for _ in range(3):
+        decoded = html.unescape(text)
+        if decoded == text:
+            break
+        text = re.sub(r"<[^>]+>", " ", decoded)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -519,6 +555,7 @@ def parse_medrxiv_json(payload: dict) -> list[dict]:
             published_date=published_date,
             summary=record.get("abstract", ""),
             id_hint=f"doi:{doi}",
+            doi=doi,
         ))
     return items
 

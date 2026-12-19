@@ -37,9 +37,9 @@ TEST_REGISTRY = {
         "industry_press": {"authority_floor": 0.4, "half_life_days": 3},
     },
     "sources": [
-        {"key": "fda_guidance", "name": "FDA", "category": "regulatory"},
-        {"key": "stat_news", "name": "STAT", "category": "industry_press"},
-        {"key": "fierce_healthcare", "name": "Fierce", "category": "industry_press"},
+        {"key": "fda_guidance", "name": "FDA", "category": "regulatory", "require_topic_match": False},
+        {"key": "stat_news", "name": "STAT", "category": "industry_press", "require_topic_match": False},
+        {"key": "fierce_healthcare", "name": "Fierce", "category": "industry_press", "require_topic_match": False},
     ],
     "throughline_keywords": ["fhir", "agentic"],
 }
@@ -330,12 +330,19 @@ class RankStoriesTopStoryQualification(unittest.TestCase):
         self.assertEqual(len(result["top_three"]), 1)
 
 
+# Sources without "require_topic_match" are checked by default; only
+# onc_astp opts out here, as in config/sources.json.
 TOPIC_REGISTRY = {
     "categories": {
         "regulatory": {"authority_floor": 0.9, "half_life_days": 30},
-        "industry_press": {"authority_floor": 0.4, "half_life_days": 3, "require_topic_match": True},
+        "agency_blog": {"authority_floor": 0.4, "half_life_days": 3},
+        "industry_press": {"authority_floor": 0.4, "half_life_days": 3},
     },
-    "sources": TEST_REGISTRY["sources"],
+    "sources": [
+        {"key": "fda_guidance", "name": "FDA", "category": "regulatory"},
+        {"key": "stat_news", "name": "STAT", "category": "industry_press"},
+        {"key": "onc_astp", "name": "ONC/ASTP", "category": "agency_blog", "require_topic_match": False},
+    ],
     "throughline_keywords": ["fhir", "agentic"],
     "ai_topic_terms": ["ai", "machine learning"],
 }
@@ -351,8 +358,17 @@ class RankStoriesTopicCheck(unittest.TestCase):
         self.assertEqual([x["title"] for x in result["off_topic"]], ["Sunscreen scare spreads"])
         self.assertEqual(rank.summarize_source_utilization(result)["stat_news"]["off_topic"], 1)
 
-    def test_categories_without_the_flag_are_not_checked(self):
-        items = [make_item(source_key="fda_guidance", title="Device labeling guidance", url="https://fda.gov/1")]
+    def test_regulatory_sources_are_checked_by_default(self):
+        # The 2026-12-19 draft's top story was FDA guidance on sepsis
+        # transmission by donated tissue.
+        items = [make_item(source_key="fda_guidance", title="Face mask enforcement policy", url="https://fda.gov/1"),
+                 make_item(source_key="fda_guidance", title="Machine learning device software guidance", url="https://fda.gov/2")]
+        result = rank.rank_stories(items, [vec(1, 0), vec(0, 1)], TOPIC_REGISTRY, {"entries": []}, "2026-09-01")
+        self.assertEqual([x["title"] for x in result["top_three"] + result["quick_hits"]], ["Machine learning device software guidance"])
+        self.assertEqual([x["title"] for x in result["off_topic"]], ["Face mask enforcement policy"])
+
+    def test_a_source_can_opt_out(self):
+        items = [make_item(source_key="onc_astp", title="VA joins TEFCA", url="https://healthit.gov/1")]
         result = rank.rank_stories(items, [vec(1, 0)], TOPIC_REGISTRY, {"entries": []}, "2026-09-01")
         self.assertEqual(len(result["top_three"] + result["quick_hits"]), 1)
         self.assertEqual(result["off_topic"], [])

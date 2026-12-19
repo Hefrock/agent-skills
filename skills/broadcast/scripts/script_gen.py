@@ -134,9 +134,28 @@ def _render_story_text(item: dict, registry: dict, max_words: int | None = None)
         summary = _closing_sentences(item["summary"], max_words)
     else:
         summary = _lead_sentences(item["summary"], max_words)
-    title = item["title"] if item["title"].endswith((".", "?", "!")) else f"{item['title']}."
+    title = _end_sentence(item["title"])
+    # cms.gov's feed often repeats the title as the whole description; the
+    # 2026-12-19 draft read it twice.
+    if _comparable(summary) == _comparable(item["title"]):
+        summary = ""
     attribution = f"Published in {item['journal']}." if item.get("journal") else f"Source: {_source_name(registry, item['source_key'])}."
-    return f"{title} {summary} {attribution}"
+    return " ".join(part for part in (title, _end_sentence(summary), attribution) if part)
+
+
+def _end_sentence(text: str) -> str:
+    """Text with a closing period added when it has none, so the next
+    sentence isn't read as part of it: FDA guidance excerpts end
+    "Regulated product: Biologics" and were read "Biologics Source: FDA
+    Guidance Documents." Empty text stays empty."""
+    text = text.strip()
+    if not text or text.endswith((".", "?", "!", "…", '"', "”", "’")):
+        return text
+    return f"{text}."
+
+
+def _comparable(text: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
 
 
 def _build_claim_index(pinned: dict) -> dict:

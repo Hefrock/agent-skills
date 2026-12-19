@@ -163,7 +163,7 @@ class SpokenLength(unittest.TestCase):
 
 class SourceLine(unittest.TestCase):
     def _story_text(self, **item_kwargs):
-        item = make_item("c1", title="T", summary="Short.", **item_kwargs)
+        item = make_item("c1", **{"title": "T", "summary": "Short.", **item_kwargs})
         pinned = {"pinned": [make_pinned_entry(item)]}
         result = script_gen.generate_script(make_rank_result(top_three=[item]), pinned, REGISTRY, "2026-09-02")
         return result["segments"][2]["text"]
@@ -177,6 +177,16 @@ class SourceLine(unittest.TestCase):
 
     def test_no_journal_keeps_the_source_name(self):
         self.assertTrue(self._story_text().endswith("Short. Source: PubMed / NCBI E-utilities."))
+
+    def test_summary_without_closing_punctuation_gets_a_period(self):
+        # 2026-12-19: "Regulated product: Biologics Source: FDA Guidance Documents."
+        text = self._story_text(summary="Regulated product: Biologics")
+        self.assertTrue(text.endswith("Regulated product: Biologics. Source: PubMed / NCBI E-utilities."))
+
+    def test_summary_that_repeats_the_title_is_not_read(self):
+        # cms.gov's description is often the title again.
+        text = self._story_text(title="Final Guidance for 2028", summary="Final  Guidance for 2028")
+        self.assertEqual(text, "Final Guidance for 2028. Source: PubMed / NCBI E-utilities.")
 
 
 class GenerateScript(unittest.TestCase):
