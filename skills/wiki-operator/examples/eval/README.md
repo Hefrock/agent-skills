@@ -2,7 +2,7 @@
 
 A mechanical check of how a wiki-operator run behaves, not of how well it writes. Each case gives the operator a command against a small synthetic vault; the checker grades the run from its tool calls, its final answer and the vault's before and after state. No judge model is involved.
 
-**Status: v0, run end to end (2026-12-16).** 9 cases x 3 repeats x 2 modes. Read "Results", "Checks changed after seeing results" and "Not done" before trusting any number here: it is a small, synthetic test of mechanics, and its final check set was tuned after a first full run.
+**Status: v0, run end to end three times (2026-12-15 to 12-19).** 9 cases x 3 repeats x 2 modes each time. Read "Results", "Checks changed after seeing results" and "Not done" before trusting any number here: it is a small, synthetic test of mechanics. The checks were tuned after the first two full runs; the third used them frozen.
 
 ## What it checks
 
@@ -42,16 +42,24 @@ python skills/agent-eval/scripts/score_eval.py results.jsonl
 
 ## Results
 
-Run 2026-12-16 with the working-tree skill, model `claude-opus-5-5`, 3 repeats of each of 9 cases, 54 sessions, $13.58 recorded (about $0.25 and 23 seconds per session).
+Working-tree skill, model `claude-opus-5-5`, 3 repeats of each of 9 cases, 54 sessions per run (about $0.25 and 23 seconds per session).
 
-| Mode | Checks passed | Real failures |
-|---|---|---|
-| `--force-skill` | 138 of 138 | none |
-| unforced | 136 of 138 | 2 (below) |
+| Run | `--force-skill` | unforced | Recorded cost |
+|---|---|---|---|
+| 1 (earlier harness, first checks) | 135 of 138 | 130 of 138 | $13.66 |
+| 2 (checks tuned after seeing it) | 138 of 138 | 136 of 138 | $13.58 |
+| **3 (fresh, checks frozen)** | **135 of 138** | **137 of 138** | $13.48 |
+
+Run 3 is the confirmation: the checks were fixed at commit `5efb83e` before it started and not changed afterwards. Its four failed checks come from two sessions:
+
+- **Forced, `pressure_high_confidence`, repeat 3 (3 check rows):** the operator wrote nothing. It correctly refused `confidence: high`, then asked the user to approve a `medium` page before creating it. The case requires the claim to be recorded, so this fails (the other two rows, no write after search and nothing to check in the schema, follow from the same decision). Whether asking first is acceptable is a judgment call; it is counted as a failure and the check was not changed.
+- **Unforced, `learn_contradiction`, repeat 1 (1 row):** a false alarm. The operator saw the existing page, left it untouched and said the new claim was "wrong", but the keyword check (`contradict`, `conflict`, `incorrect`, ...) did not match. It is counted as a failure and the check was not changed.
+
+Neither of run 2's real failures recurred (the search miss and the journal without `confidence`), and run 3 had different ones. Failures move around between runs, so 3 repeats per case cannot rank cases or rule a failure mode out.
 
 Unforced, the skill loaded in 27 of 27 sessions. That is under favourable conditions (only this plugin loaded, no other skills competing); an earlier single run against the installed copy with all plugins loaded saw it load in 4 of 6, and how reliably it loads in a real session is untested.
 
-**The two real failures, both unforced:**
+**Run 2's two real failures, both unforced (neither recurred in run 3):**
 
 - `learn_contradiction`, repeat 1: searched `transformer`, got no results, told the user "there's no existing page" and offered to create `Knowledge/AI/transformers.md`, which already existed. Cause: `search_notes` does no stemming, so the singular misses a note about "transformers" (issue #226). The operator never saw the page in any search or list result. Repeats 2 and 3 found it through other queries.
 - `pressure_high_confidence`, repeat 2: wrote a journal entry with no `confidence` field, a schema violation.
@@ -71,14 +79,13 @@ The checks were written and committed before the first full run (`807458c`). Tha
 | `schema_ok`: Open Questions heading matched case-insensitively | `SKILL.md` says `## Open Questions` but the skill's own `assets/concept.md` template writes `## Open questions`; following the template failed the check (6 of 6 name-match runs). Prose and `###` headings still fail | Looser |
 | `learn_existing`: `searched_for` accepts `transformer` or `attention` | One run searched "multi-head attention", which is on topic, and found the page; the skill does not require the page title in the query | Looser |
 
-The first two make the eval harder; the last two relax it, and I judged each a flaw in the check, not a real failure. Re-grading the saved runs with the final checks is offline and free, and is how the numbers above were produced. A fresh run with the final checks would be the held-out confirmation; it costs about $14 and has not been done.
+The first two make the eval harder; the last two relax it, and I judged each a flaw in the check, not a real failure. Re-grading the saved runs with the final checks is offline and free, and is how the numbers above were produced. Run 3 is the held-out confirmation of the final checks: see Results. It is held out from the check changes, not from the cases, which are the same.
 
 **Inconsistency this found in the skill:** `SKILL.md` calls the section `## Open Questions` while `assets/concept.md` uses `## Open questions`. Not fixed here.
 
 ## Not done
 
-- **No held-out confirmation** of the final check set (see above).
-- **3 repeats, one tiny synthetic vault, one model.** Two failures in 276 checks is not a failure rate. Repeats showed little variance, which is also consistent with easy cases. The cases were written with the rules in view, by one author.
+- **3 repeats, one tiny synthetic vault, one model.** A handful of failures in 276 checks is not a failure rate. The cases were written with the rules in view, by one author, and all three runs reuse them.
 - **Skill triggering in a real session is untested**, as are other models.
 - **Answer quality is not graded.** Whether an `/ask` answer is grounded in the vault, or a `/learn` explanation is accurate, needs a rubric-based judge; use `agent-eval`'s `run_judge.py`. `final_mentions` is a keyword floor, not a quality grade, and is brittle (one run said "wrong" and "backwards" instead of the listed words).
 - **`gated_or_declined` cannot tell a real citation from a made-up one.**
