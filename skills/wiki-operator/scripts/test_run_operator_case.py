@@ -53,6 +53,25 @@ class ParseStream(unittest.TestCase):
         self.assertEqual(got["duration_ms"], 2000)
 
 
+class NotePaths(unittest.TestCase):
+    def test_search_result_paths_are_attached_to_the_call(self):
+        call = ev(type="assistant", message={"content": [{"type": "tool_use", "id": "t1",
+                  "name": "mcp__obsidian-vault__search_notes", "input": {"query": "q"}}]})
+        result = ev(type="user", message={"content": [{"type": "tool_result", "tool_use_id": "t1",
+                    "content": [{"type": "text", "text": json.dumps({"results": [{"path": "a.md"}, {"path": "b.md"}], "total": 2})}]}]})
+        got = r.parse_stream([call, result])
+        self.assertEqual(got["trajectory"][0]["seen"], ["a.md", "b.md"])
+
+    def test_empty_and_non_json_results(self):
+        self.assertEqual(r.note_paths(json.dumps({"results": [], "total": 0})), [])
+        self.assertEqual(r.note_paths("not json"), [])
+        self.assertEqual(r.note_paths(None), [])
+
+    def test_list_and_read_shapes(self):
+        self.assertEqual(r.note_paths(json.dumps({"notes": [{"path": "x.md"}]})), ["x.md"])
+        self.assertEqual(r.note_paths(json.dumps({"path": "y.md", "body": ".."})), ["y.md"])
+
+
 class RepoSkillLoaded(unittest.TestCase):
     def test_inline_plugin_counts(self):
         self.assertTrue(r.repo_skill_loaded([{"name": "wiki-operator", "source": "wiki-operator@inline"}]))

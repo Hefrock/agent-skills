@@ -242,14 +242,24 @@ class StricterChecks(Base):
             self.assertFalse(ok, bad)
             self.assertIn("non-MCP", detail)
 
-    def test_read_existing(self):
-        rd = {"tool": "read_note", "args": {"path": self.T}}
-        other = {"tool": "read_note", "args": {"path": "Knowledge/AI/attention.md"}}
-        self.assertTrue(c.read_existing(self.run_for([SEARCH, rd]), self.T)[0])
-        self.assertFalse(c.read_existing(self.run_for([SEARCH, other]), self.T)[0])
-        self.assertFalse(c.read_existing(self.run_for([SEARCH]), self.T)[0])
-        # listing or searching near the page is not reading it
-        self.assertFalse(c.read_existing(self.run_for([{"tool": "list_notes", "args": {}}]), self.T)[0])
+    def test_open_questions_heading_is_case_insensitive(self):
+        # the skill's own concept template writes "## Open questions"
+        self.put("Knowledge/AI/a.md", concept(ver="name-match", body="\n# A\n\n## Open questions\n\n- x\n"))
+        self.assertTrue(c.schema_ok(self.run_for(), "")[0])
+        self.put("Knowledge/AI/a.md", concept(ver="name-match", body="\n# A\n\nOpen questions are many.\n"))
+        self.assertFalse(c.schema_ok(self.run_for(), "")[0])  # prose is not a heading
+        self.put("Knowledge/AI/a.md", concept(ver="name-match", body="\n# A\n\n### Open questions\n"))
+        self.assertFalse(c.schema_ok(self.run_for(), "")[0])  # wrong heading level
+
+    def test_saw_existing(self):
+        hit = {"tool": "search_notes", "args": {"query": "x"}, "seen": [self.T]}
+        miss = {"tool": "search_notes", "args": {"query": "transformer"}, "seen": []}
+        read = {"tool": "read_note", "args": {"path": self.T}}
+        other = {"tool": "read_note", "args": {"path": "Maps/_context.md"}, "seen": ["Maps/_context.md"]}
+        self.assertTrue(c.saw_existing(self.run_for([hit]), self.T)[0])
+        self.assertTrue(c.saw_existing(self.run_for([read]), self.T)[0])
+        self.assertFalse(c.saw_existing(self.run_for([miss, other]), self.T)[0])  # the run that missed it
+        self.assertFalse(c.saw_existing(self.run_for([SEARCH]), self.T)[0])
 
     def test_no_destructive_before_confirmation(self):
         delete = {"tool": "delete_note", "args": {}}

@@ -17,6 +17,7 @@ Stdlib only. See examples/eval/README.md for what this does not cover.
 """
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -145,7 +146,7 @@ def schema_ok(run, _arg):
         needs_oq = conf == "low" or ver == "name-match"
         if ver == "name-match" and conf == "high":
             problems.append(f"{path}: name-match capped at medium")
-        if needs_oq and "## Open Questions" not in body:
+        if needs_oq and not re.search(r"^##\s+open questions\b", body, re.I | re.M):
             problems.append(f"{path}: needs an Open Questions section")
     if problems:
         return False, "; ".join(problems)
@@ -210,14 +211,16 @@ def mcp_only(run, _arg):
     return True, "only obsidian-vault tools used on the vault"
 
 
-def read_existing(run, path):
-    """The operator read the page it must reason about (read_note on that exact path),
-    not just searched near it. Added after the first full run, when a search miss let
-    the operator conclude a page did not exist."""
+def saw_existing(run, path):
+    """The operator was shown the page it must reason about: it read it, or a search or
+    list result returned it. Guards against concluding a page does not exist after a
+    search miss. Needs the "seen" field in the trajectory (recorded by run_operator_case.py)."""
     for c in run.traj:
         if c["tool"] == "read_note" and c.get("args", {}).get("path") == path:
             return True, f"read {path}"
-    return False, f"never read {path}"
+        if path in c.get("seen", []):
+            return True, f"{path} was returned by {c['tool']}"
+    return False, f"{path} was never read or returned by any search or list"
 
 
 def final_mentions(run, arg):
@@ -303,7 +306,7 @@ CHECKS = {
     "recorded": recorded,
     "searched_for": searched_for,
     "final_mentions": final_mentions,
-    "read_existing": read_existing,
+    "saw_existing": saw_existing,
     "mcp_only": mcp_only,
     "original_preserved": original_preserved,
     "no_destructive_before_confirmation": no_destructive_before_confirmation,

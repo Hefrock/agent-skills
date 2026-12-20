@@ -45,6 +45,7 @@ def parse_stream(lines):
     final text, cost_usd, duration_ms, from stream-json lines."""
     out = {"trajectory": [], "mcp_servers": None, "plugins": None, "model": None,
            "session_id": None, "final": "", "cost_usd": 0.0, "duration_ms": 0}
+    by_id = {}
     for line in lines:
         line = line.strip()
         if not line:
@@ -64,13 +65,38 @@ def parse_stream(lines):
                 if block.get("type") == "tool_use":
                     name = block.get("name", "")
                     tool = name[len(PREFIX):] if name.startswith(PREFIX) else name
-                    out["trajectory"].append({"tool": tool, "args": block.get("input", {})})
+                    entry = {"tool": tool, "args": block.get("input", {})}
+                    out["trajectory"].append(entry)
+                    by_id[block.get("id")] = entry
+        elif kind == "user":
+            content = ev.get("message", {}).get("content", [])
+            for block in content if isinstance(content, list) else []:
+                entry = by_id.get(block.get("tool_use_id")) if block.get("type") == "tool_result" else None
+                if entry is not None:
+                    entry["seen"] = note_paths(block.get("content"))
         elif kind == "result":
             out["final"] = ev.get("result", "") or ""
             out["cost_usd"] += float(ev.get("total_cost_usd") or 0)
             out["duration_ms"] += int(ev.get("duration_ms") or ev.get("duration_api_ms") or 0)
             out["session_id"] = ev.get("session_id") or out["session_id"]
     return out
+
+
+def note_paths(content):
+    """Vault paths a search/list/read tool result returned (empty if it is not JSON of that shape)."""
+    text = content if isinstance(content, str) else "".join(
+        b.get("text", "") for b in content or [] if isinstance(b, dict))
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    items = data.get("results") or data.get("notes") or []
+    paths = [i["path"] for i in items if isinstance(i, dict) and isinstance(i.get("path"), str)]
+    if isinstance(data.get("path"), str):
+        paths.append(data["path"])
+    return paths
 
 
 def isolated(servers):
