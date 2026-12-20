@@ -55,6 +55,7 @@ import narrate  # noqa: E402
 import qa_gate  # noqa: E402
 import audio_synth  # noqa: E402
 import archive  # noqa: E402
+import edge_voice  # noqa: E402
 
 DEFAULT_MAX_RESULTS_PER_SOURCE = 10
 # 6s (~10 calls/minute) is deliberately conservative, not a guess: a 2s
@@ -65,6 +66,12 @@ DEFAULT_MAX_RESULTS_PER_SOURCE = 10
 # has to assume that quota is lower than it looks from a single
 # successful call, not higher.
 DEFAULT_SYNTH_DELAY_SECONDS = 6.0
+# Pause between embedding calls. A live run (2026-12-17) made 115 sequential
+# embedding calls in about 70 s and lost 2 of them to 429s even after retries,
+# which fits a per-minute request cap. 0.7 s keeps a run near 85 calls a
+# minute; the key's real limit is unmeasured, so treat this as a working
+# default (--embed-delay-seconds 0 turns it off).
+DEFAULT_EMBED_DELAY_SECONDS = 0.7
 
 
 def _fetch_for_source(source: dict, max_results: int) -> list[dict]:
@@ -131,7 +138,7 @@ def ingest_all(registry: dict, max_results_per_source: int = DEFAULT_MAX_RESULTS
     return {"items": items, "failed": failed}
 
 
-def embed_items(items: list[dict], api_key: str, embed_fn=dedup_store.embed_text) -> dict:
+def embed_items(items: list[dict], api_key: str, embed_fn=dedup_store.embed_text, delay_seconds: float = 0.0) -> dict:
     """Computes one embedding per item via embed_fn (defaults to the real
     dedup_store.embed_text; tests inject a fake). Same batch-resilience
     policy as ingest_all: one item's embedding failure drops that item
@@ -140,11 +147,18 @@ def embed_items(items: list[dict], api_key: str, embed_fn=dedup_store.embed_text
     same length and order — and records it into failed instead of
     aborting the whole batch.
 
+    delay_seconds pauses between calls (never before the first or after the
+    last), counting a failed call too: it still used a slot in the
+    provider's rate window. Default 0.0 so tests and callers that inject a
+    fake embed_fn are not slowed; the CLI default is DEFAULT_EMBED_DELAY_SECONDS.
+
     Returns {"items": [...], "embeddings": [...], "failed": [{"item", "error"}, ...]}."""
     ok_items = []
     embeddings = []
     failed = []
-    for item in items:
+    for index, item in enumerate(items):
+        if index and delay_seconds > 0:
+            time.sleep(delay_seconds)
         try:
             embeddings.append(embed_fn(f"{item['title']} {item['summary']}", api_key))
             ok_items.append(item)
@@ -177,6 +191,9 @@ def run_episode(
     top_three_count: int = rank.DEFAULT_TOP_THREE_COUNT,
     quick_hits_count: int = rank.DEFAULT_QUICK_HITS_COUNT,
     text_only: bool = False,
+    embed_delay_seconds: float = 0.0,
+    dedup_method: str = "embedding",
+    dedup_compare: bool = False,
 ) -> dict:
     """The full pipeline for one day's episode, wired end to end: ingest
     -> embed -> rank -> pin evidence -> generate script -> narrate (best-
@@ -337,6 +354,9 @@ def run_episode(
     pass against Gemini TTS's free-tier rate limit — a smaller episode is
     the free lever to pull before reaching for paid quota.
 
+    embed_delay_seconds (default 0.0 here — see DEFAULT_EMBED_DELAY_SECONDS
+    for why the CLI default is 0.7): pause between embedding calls.
+
     text_only (default False): produce the day's text archive and stop —
     no narration and no audio synthesis, so the only Gemini calls are the
     per-item embeddings. Ingest, ranking, evidence pinning, script
@@ -351,6 +371,10 @@ def run_episode(
     synth_cache_hits that avoided a call. These are not HTTP attempts: a
     429 retry inside gemini_retry-backed calls is not counted here, so they
     are a lower bound on quota actually consumed."""
+    if dedup_method not in ("embedding", "lexical"):
+        raise ValueError(f"dedup_method must be 'embedding' or 'lexical', got {dedup_method!r}")
+    lexical = dedup_method == "lexical"
+
     ingest_result = ingest_all(registry, max_results_per_source, fetch_fn)
 
     if dry_run:
@@ -361,7 +385,7 @@ def run_episode(
             "dry_run": True,
             "ingest_failed": ingest_result["failed"],
             "items_ingested": items_ingested,
-            "embed_calls_estimate": items_ingested,
+            "embed_calls_estimate": 0 if lexical else items_ingested,
             "narration_calls_estimate_max": 0 if text_only else max_selected_stories,
             # +4: intro/disclosure/quick_hits_transition/outro — the fixed
             # connective segments every real script can carry (quick_hits_
@@ -371,11 +395,23 @@ def run_episode(
             "synth_calls_estimate_max": 0 if text_only else max_selected_stories + 4,
         }
 
-    embed_result = embed_items(ingest_result["items"], api_key, embed_fn)
+    if lexical:
+        # word fingerprints: no network, no key, nothing to pace
+        embed_result = embed_items(ingest_result["items"], api_key, dedup_store.embed_lexical)
+        similarity_threshold = dedup_store.DEFAULT_LEXICAL_SIMILARITY_THRESHOLD
+    else:
+        embed_result = embed_items(ingest_result["items"], api_key, embed_fn, delay_seconds=embed_delay_seconds)
+        similarity_threshold = dedup_store.DEFAULT_SIMILARITY_THRESHOLD
+
+    dedup_comparison = None
+    if dedup_compare and not lexical:
+        texts = [f"{item['title']} {item['summary']}" for item in embed_result["items"]]
+        dedup_comparison = dedup_store.compare_methods(texts, embed_result["embeddings"])
 
     rank_result = rank.rank_stories(
         embed_result["items"], embed_result["embeddings"], registry, store, current_date=run_date,
         top_three_count=top_three_count, quick_hits_count=quick_hits_count,
+        similarity_threshold=similarity_threshold,
     )
 
     selected = rank_result["top_three"] + rank_result["quick_hits"]
@@ -431,10 +467,13 @@ def run_episode(
     return {
         "run_date": run_date,
         "text_only": text_only,
+        "dedup_method": dedup_method,
+        "dedup_comparison": dedup_comparison,
         "archive_entries": archive_entries,
         "call_counts": {
-            # embed_items() makes exactly one embed_fn call per ingested item
-            "embed": len(ingest_result["items"]),
+            # embed_items() makes exactly one embed_fn call per ingested item;
+            # lexical fingerprints are computed locally and are not API calls
+            "embed": 0 if lexical else len(ingest_result["items"]),
             "narrate": narration_result["narration_attempted"] if narration_result else 0,
             "synth": synth_calls,
             "synth_cache_hits": synth_cache_hits,
@@ -476,6 +515,8 @@ def _report_json(result: dict) -> dict:
     return {
         "run_date": result["run_date"],
         "text_only": result["text_only"],
+        "dedup_method": result["dedup_method"],
+        **({"dedup_comparison": result["dedup_comparison"]} if result["dedup_comparison"] is not None else {}),
         "call_counts": result["call_counts"],
         "archive_entry_count": len(result["archive_entries"]),
         "ingest_failed": result["ingest_failed"],
@@ -483,6 +524,30 @@ def _report_json(result: dict) -> dict:
         "top_three_count": len(result["rank_result"]["top_three"]),
         "quick_hits_count": len(result["rank_result"]["quick_hits"]),
         "dropped_duplicates_count": len(result["rank_result"]["dropped_duplicates"]),
+        # Which item was dropped and what it matched, so a reviewer can tell
+        # a real duplicate from two different reports with templated wording.
+        "dropped_duplicates": [
+            {
+                "title": d["title"],
+                "source_key": d["source_key"],
+                "url": d["url"],
+                "matched_title": d["dedup"].get("matched_title"),
+                "match": d["dedup"].get("match"),
+                "similarity": d["dedup"].get("similarity"),
+            }
+            for d in result["rank_result"]["dropped_duplicates"]
+        ],
+        "already_aired_count": len(result["rank_result"].get("already_aired", [])),
+        "already_aired": [
+            {"title": a["title"], "source_key": a["source_key"], "url": a["url"], "matched_title": a["dedup"].get("matched_title"),
+             "first_seen_date": a["dedup"].get("first_seen_date")}
+            for a in result["rank_result"].get("already_aired", [])
+        ],
+        "off_topic_count": len(result["rank_result"].get("off_topic", [])),
+        "off_topic": [
+            {"title": o["title"], "source_key": o["source_key"], "url": o["url"]}
+            for o in result["rank_result"].get("off_topic", [])
+        ],
         "source_utilization": rank.summarize_source_utilization(result["rank_result"]),
         "pinned_count": len(result["pinned"]["pinned"]),
         "pinned_skipped_no_summary_count": len(result["pinned"]["skipped_no_summary"]),
@@ -511,8 +576,36 @@ def main() -> int:
     parser.add_argument("--date", default=date.today().isoformat(), help="Run date, ISO format (default: today).")
     parser.add_argument("--max-results-per-source", type=int, default=DEFAULT_MAX_RESULTS_PER_SOURCE)
     parser.add_argument(
-        "--synth-delay-seconds", type=float, default=DEFAULT_SYNTH_DELAY_SECONDS,
-        help="Pause between synthesize_text() calls, to stay under Gemini TTS's real rate limit (confirmed live: a tight sequential loop with no delay hit HTTP 429s and read timeouts).",
+        "--synth-delay-seconds", type=float, default=None,
+        help=f"Pause between voice synthesis calls. Default: {DEFAULT_SYNTH_DELAY_SECONDS} s for the Gemini backend, to stay under "
+        "Gemini TTS's real rate limit (confirmed live: a tight sequential loop with no delay hit HTTP 429s and read timeouts); "
+        "0 for the edge backend, whose live bursts needed no pacing.",
+    )
+    parser.add_argument(
+        "--dedup-method", choices=["embedding", "lexical"], default="embedding",
+        help="How same-story duplicates are found. 'embedding' (default): one Gemini embedding call per story, needs "
+        "GEMINI_API_KEY. 'lexical': word fingerprints computed locally, no key and no API calls; its threshold is "
+        "provisional until --dedup-compare has been run on real days.",
+    )
+    parser.add_argument(
+        "--dedup-compare", action="store_true",
+        help="With --dedup-method embedding: also score every pair of the day's stories with the lexical method and "
+        "write the agreement to report.json (dedup_comparison), to calibrate the lexical threshold on real data.",
+    )
+    parser.add_argument(
+        "--show-name", default="Healthcare AI Briefing",
+        help="Show name spoken in the intro and outro, used in the archive heading and in each feed item's title and GUID "
+        "(so set it before the first published episode). Default: %(default)s.",
+    )
+    parser.add_argument(
+        "--voice-backend", choices=["gemini", "edge"], default="gemini",
+        help="'gemini' (default): Gemini TTS, stdlib only, uses the API key's TTS quota. 'edge': free Microsoft Edge voices via "
+        f"edge_voice.py; needs `pip install {edge_voice.EDGE_TTS_REQUIREMENT}` and ffmpeg, uses an unofficial endpoint that can "
+        "change without notice, and also writes episode.mp3. Embeddings still use GEMINI_API_KEY either way.",
+    )
+    parser.add_argument(
+        "--embed-delay-seconds", type=float, default=DEFAULT_EMBED_DELAY_SECONDS,
+        help="Pause between embedding calls, to stay under Gemini's per-minute request cap (a live run of 115 sequential calls lost 2 to 429s even with retries). 0 turns pacing off.",
     )
     parser.add_argument(
         "--no-narration", dest="enable_narration", action="store_false",
@@ -564,8 +657,16 @@ def main() -> int:
     args = parser.parse_args()
 
     api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key and not args.dry_run:
-        print("GEMINI_API_KEY must be set — embeddings, narration, and audio synthesis all require it.", file=sys.stderr)
+    needs_key = []
+    if not args.dry_run:
+        if args.dedup_method == "embedding":
+            needs_key.append("embeddings (--dedup-method embedding; use --dedup-method lexical to avoid)")
+        if args.enable_narration and not args.text_only:
+            needs_key.append("narration (use --no-narration to avoid)")
+        if args.voice_backend == "gemini" and not args.text_only:
+            needs_key.append("Gemini TTS (use --voice-backend edge to avoid)")
+    if needs_key and not api_key:
+        print("GEMINI_API_KEY must be set for: " + "; ".join(needs_key), file=sys.stderr)
         return 2
 
     os.makedirs(args.data_dir, exist_ok=True)
@@ -590,23 +691,58 @@ def main() -> int:
         print(json.dumps(result, indent=2))
         return 0
 
-    synth_cache_dir = os.path.join(args.data_dir, "audio_cache") if args.audio_cache else None
+    edge = args.voice_backend == "edge"
+    synth_delay_seconds = args.synth_delay_seconds
+    if synth_delay_seconds is None:
+        synth_delay_seconds = 0.0 if edge else DEFAULT_SYNTH_DELAY_SECONDS
+
+    voice_kwargs = {}
+    if edge and not args.text_only:
+        # Fail before ingest, embeddings or evidence pinning spend anything.
+        try:
+            edge_voice.check_available()
+        except edge_voice.VoiceBackendUnavailable as e:
+            print(f"--voice-backend edge: {e}", file=sys.stderr)
+            return 2
+        synth_fn, synth_dialogue_fn = edge_voice.make_synth_fns()
+        voice_kwargs = {"synth_fn": synth_fn, "synth_dialogue_fn": synth_dialogue_fn}
+
+    # The audio cache is keyed on segment text only, so each backend gets its own
+    # directory: an edge episode must never pick up a Gemini-voiced segment.
+    cache_root = os.path.join(args.data_dir, "audio_cache")
+    synth_cache_dir = (os.path.join(cache_root, "edge") if edge else cache_root) if args.audio_cache else None
 
     with evidence_pinning_client.EvidencePinningClient(store_path=evidence_store_path) as client:
         result = run_episode(
             args.date, registry, store, client, api_key,
-            max_results_per_source=args.max_results_per_source, synth_delay_seconds=args.synth_delay_seconds,
+            max_results_per_source=args.max_results_per_source, synth_delay_seconds=synth_delay_seconds,
             enable_narration=args.enable_narration, narration_success_threshold=args.narration_success_threshold,
             normalize_audio=args.normalize_audio, inter_segment_silence_ms=args.inter_segment_silence_ms,
             synth_cache_dir=synth_cache_dir,
             top_three_count=args.top_three_count, quick_hits_count=args.quick_hits_count,
-            host_style=args.host_style, text_only=args.text_only,
+            host_style=args.host_style, text_only=args.text_only, embed_delay_seconds=args.embed_delay_seconds,
+            show_name=args.show_name, dedup_method=args.dedup_method, dedup_compare=args.dedup_compare,
+            **voice_kwargs,
         )
 
     dedup_store.save_store(result["store"], store_path)
 
     os.makedirs(episode_dir, exist_ok=True)
     report = _report_json(result)
+    report["voice_backend"] = args.voice_backend
+
+    mp3_failed = False
+    if edge and result["episode_audio"] is not None:
+        try:
+            mp3 = edge_voice.wav_to_mp3(result["episode_audio"]["full_episode_wav"])
+        except edge_voice.VoiceBackendError as e:
+            report["episode_mp3_error"] = str(e)
+            mp3_failed = True
+        else:
+            with open(os.path.join(episode_dir, "episode.mp3"), "wb") as f:
+                f.write(mp3)
+            report["episode_mp3_bytes"] = len(mp3)
+
     with open(os.path.join(episode_dir, "report.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
 
@@ -632,6 +768,8 @@ def main() -> int:
     print(json.dumps(report, indent=2))
     if args.text_only:
         return 0 if report["qa_passed"] else 1
+    if mp3_failed:
+        return 1
     return 0 if report["episode_produced"] else 1
 
 

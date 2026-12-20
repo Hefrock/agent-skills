@@ -30,6 +30,7 @@ stdlib only, matching this repo's other reference tooling.
 import json
 import math
 import os
+import re
 
 REQUIRED_CATEGORY_FIELDS = {"authority_floor", "half_life_days"}
 REQUIRED_SOURCE_FIELDS = {"key", "name", "category"}
@@ -74,6 +75,8 @@ def validate_registry(registry: dict) -> None:
         seen_keys.add(source["key"])
         if source["category"] not in registry["categories"]:
             raise RegistryValidationError(f"Source '{source['key']}' references unknown category '{source['category']}'")
+        if not isinstance(source.get("require_topic_match", True), bool):
+            raise RegistryValidationError(f"Source '{source['key']}' require_topic_match must be true or false")
 
 
 def get_source(registry: dict, key: str) -> dict:
@@ -110,6 +113,33 @@ def score_source_item(registry: dict, source_key: str, age_days: float) -> float
 
 
 # ── Topic scope classification ───────────────────────────────────────────
+
+def matches_show_topic(text: str, registry: dict) -> bool:
+    """True if text has an AI term from registry["ai_topic_terms"] (whole
+    word, case-insensitive, optional plural "s"; "A.I." counts as "ai")
+    or any throughline keyword. Applied to every source that doesn't opt
+    out (see source_requires_topic_match). Whole words so "said" or "plain" never match "ai"."""
+    if classify_topic_scope(text, registry.get("throughline_keywords", [])) == "throughline":
+        return True
+    normalized = re.sub(r"\bA\.I\.", "AI", text)
+    for term in registry.get("ai_topic_terms", []):
+        words = [re.escape(w) for w in term.split()]
+        pattern = r"\b" + r"[\s\-]+".join(words) + r"s?\b"
+        if re.search(pattern, normalized, re.IGNORECASE):
+            return True
+    return False
+
+
+def source_requires_topic_match(registry: dict, source_key: str) -> bool:
+    """Every source's items must match the show's topic unless the source
+    opts out with "require_topic_match": false in config/sources.json. On by
+    default so a newly added source is filtered until someone decides it
+    needn't be: the 2026-12-19 draft read EPA ozone and FDA face-mask items
+    because only news and the ONC blog were checked. Opt out only when the
+    source's own query already requires AI terms, or when every item is
+    wanted regardless of topic (ONC/ASTP)."""
+    return get_source(registry, source_key).get("require_topic_match", True)
+
 
 def classify_topic_scope(text: str, throughline_keywords: list[str]) -> str:
     """'throughline' if any keyword appears as a substring (case-insensitive)

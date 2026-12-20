@@ -12,8 +12,11 @@ Stdlib only (unittest). Run: python test_ingest.py
 """
 
 import importlib.util
+import json
 import os
 import unittest
+import urllib.parse
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "ingest.py")
@@ -206,6 +209,58 @@ ARXIV_FIXTURE_MALFORMED_ENTRY = """<?xml version="1.0" encoding="UTF-8"?>
 </entry>
 </feed>
 """
+
+
+class PubmedAndArxivEntities(unittest.TestCase):
+    """The first real episode read "&lt;" and "&#xe4;" aloud: PubMed's
+    abstracts arrive entity-escaped (often twice), and the regex parser
+    never decoded them."""
+
+    def _pubmed(self, title, abstract):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace(
+            "FHIR-based interoperability framework for clinical decision support", title
+        ).replace("This study evaluates a FHIR-based framework for real-time CDS integration.", abstract)
+        return ingest.parse_pubmed_efetch_xml(xml)[0]
+
+    def test_double_escaped_entities_are_decoded(self):
+        item = self._pubmed("Migr&amp;#xe4;ne &amp;amp; AI", "Effect (P&amp;lt;.001) in the Migr&amp;#xe4;ne App, AUC&amp;#x2009;=&amp;#x2009;0.74.")
+        self.assertEqual(item["title"], "Migräne & AI")
+        self.assertEqual(item["summary"], "Effect (P<.001) in the Migräne App, AUC = 0.74.")
+
+    def test_decoded_angle_brackets_do_not_eat_the_text_between_them(self):
+        item = self._pubmed("T", "Patients with n&amp;lt;5 visits and n&amp;gt;10 visits.")
+        self.assertEqual(item["summary"], "Patients with n<5 visits and n>10 visits.")
+
+    def test_real_markup_inside_an_abstract_is_still_stripped(self):
+        item = self._pubmed("T", "A <i>FHIR</i> study of H<sub>2</sub>O.")
+        self.assertEqual(item["summary"], "A FHIR study of H2O.")
+
+    def test_arxiv_entities_are_decoded(self):
+        xml = ARXIV_FIXTURE.replace("FHIR-backed benchmark", "FHIR-backed benchmark (p &amp;lt; 0.05, R&amp;amp;D)", 1)
+        item = ingest.parse_arxiv_atom_xml(xml)[0]
+        self.assertIn("(p < 0.05, R&D)", item["summary"])
+
+
+class PubmedJournal(unittest.TestCase):
+    """The spoken source line now names the journal: "PubMed / NCBI
+    E-utilities" was read after all seven quick hits."""
+
+    def test_journal_title_is_captured(self):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace(
+            "<Article>", "<Article>\n<Journal>\n<ISSN>2561-326X</ISSN>\n<Title>JMIR formative research</Title>\n<ISOAbbreviation>JMIR Form Res</ISOAbbreviation>\n</Journal>", 1)
+        self.assertEqual(ingest.parse_pubmed_efetch_xml(xml)[0]["journal"], "JMIR formative research")
+
+    def test_journal_entities_are_decoded(self):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace(
+            "<Article>", "<Article>\n<Journal><Title>Journal of law &amp;amp; medicine</Title></Journal>", 1)
+        self.assertEqual(ingest.parse_pubmed_efetch_xml(xml)[0]["journal"], "Journal of law & medicine")
+
+    def test_no_journal_means_no_journal_key(self):
+        self.assertNotIn("journal", ingest.parse_pubmed_efetch_xml(PUBMED_FIXTURE_NUMERIC_MONTH)[0])
+
+    def test_book_title_elsewhere_in_the_record_is_not_mistaken_for_a_journal(self):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace("<Article>", "<Article>\n<Book><Title>Not a journal</Title></Book>", 1)
+        self.assertNotIn("journal", ingest.parse_pubmed_efetch_xml(xml)[0])
 
 
 class ParseArxivAtomXml(unittest.TestCase):
@@ -407,7 +462,27 @@ class ParseRssXml(unittest.TestCase):
             items[0]["url"],
             "https://healthit.gov/blog/interoperability/nine-teams-one-mission-meet-the-ehignite-phase-1-winners/",
         )
-        self.assertIn("appeared first on ONC Blog", items[0]["summary"])
+        # The WordPress "The post ... appeared first on ..." footer is
+        # stripped: it was read aloud in the first real episode.
+        self.assertEqual(items[0]["summary"], "What started as a challenge to tame unwieldy single patient EHI exports…")
+
+    def test_wordpress_footer_and_bracketed_ellipsis_removed_in_the_real_shape(self):
+        # Exact shape from the 2026-12-18 draft: "[…]" then the footer, whose
+        # link tag left a space before the final period.
+        xml = RSS_FIXTURE_ONC_ASTP_SHAPE.replace(
+            "exports&#8230; The post Nine Teams, One Mission appeared first on ONC Blog.",
+            'exports, according to a [&#8230;] The post <a href="https://healthit.gov/x">Nine Teams. One Mission</a> appeared first on <a href="https://healthit.gov">ONC Blog</a>.',
+        )
+        items = ingest.parse_rss_xml(xml, source_key="onc_astp")
+        self.assertEqual(items[0]["summary"], "What started as a challenge to tame unwieldy single patient EHI exports, according to a…")
+
+    def test_text_mentioning_a_post_mid_sentence_is_kept(self):
+        xml = RSS_FIXTURE_ONC_ASTP_SHAPE.replace(
+            "exports&#8230; The post Nine Teams, One Mission appeared first on ONC Blog.",
+            "exports. The post office is closed.",
+        )
+        items = ingest.parse_rss_xml(xml, source_key="onc_astp")
+        self.assertTrue(items[0]["summary"].endswith("The post office is closed."))
 
     def test_hit_consultant_shaped_feed_produces_an_item(self):
         # Regression coverage for the real WordPress shape confirmed on
@@ -426,8 +501,36 @@ class ParseRssXml(unittest.TestCase):
         self.assertEqual(items[0]["title"], "M&A: Cureety Acquires Reimagine Care to Expand Precision Oncology Platform")
         self.assertEqual(items[0]["url"], "https://hitconsultant.net/2026/09/02/cureety-acquires-reimagine-care/")
         self.assertIn("Cureety has acquired Nashville-based Reimagine Care", items[0]["summary"])
-        self.assertIn("Read More", items[0]["summary"])
+        # "What You Should Know" and "... Read More" are stripped: both were
+        # read aloud in the 2026-12-18 draft.
+        self.assertEqual(items[0]["summary"], "Paris-based precision oncology company Cureety has acquired Nashville-based Reimagine Care.")
         self.assertNotIn("<a ", items[0]["summary"])
+
+    def test_read_more_after_a_cut_sentence_becomes_an_ellipsis(self):
+        # Real shape from the 2026-12-18 draft: the excerpt stops mid-sentence.
+        xml = RSS_FIXTURE_HIT_CONSULTANT_SHAPE.replace(
+            "What You Should Know Paris-based precision oncology company Cureety has acquired Nashville-based Reimagine Care.",
+            "What You Should Know Five-Pillar Strategic Assessment, accelerating analytics delivery while preparing Sharp’s infrastructure")
+        items = ingest.parse_rss_xml(xml, source_key="hit_consultant")
+        self.assertEqual(items[0]["summary"], "Five-Pillar Strategic Assessment, accelerating analytics delivery while preparing Sharp’s infrastructure…")
+
+    def test_what_you_should_know_mid_text_is_kept(self):
+        xml = RSS_FIXTURE_HIT_CONSULTANT_SHAPE.replace(
+            "What You Should Know Paris-based", "Here is what you should know about Paris-based")
+        items = ingest.parse_rss_xml(xml, source_key="hit_consultant")
+        self.assertTrue(items[0]["summary"].startswith("Here is what you should know about Paris-based"))
+
+    def test_stat_plus_paywall_marker_is_removed_from_titles(self):
+        for raw, clean in [
+            ("STAT+: Experiments show AI agents currently lack the ability to reason about science",
+             "Experiments show AI agents currently lack the ability to reason about science"),
+            ("Opinion: STAT+: Patrick J. Kennedy: We must measure mental health care",
+             "Opinion: Patrick J. Kennedy: We must measure mental health care"),
+            ("Opinion: I’m a radiologist. Before you upload your MRI to an AI chatbot, read this",
+             "Opinion: I’m a radiologist. Before you upload your MRI to an AI chatbot, read this"),
+        ]:
+            xml = RSS_FIXTURE_ONC_ASTP_SHAPE.replace("Nine Teams, One Mission: Meet the EHIgnite Phase 1 Winners", raw)
+            self.assertEqual(ingest.parse_rss_xml(xml, source_key="stat_news")[0]["title"], clean)
 
     def test_cms_shaped_feed_produces_an_item(self):
         # Regression coverage for the real, messy CMS shape confirmed live
@@ -535,7 +638,15 @@ class CleanHtmlText(unittest.TestCase):
         # markup ("&lt;p&gt;...&lt;/p&gt;", not literal "<p>...</p>") — the
         # tag-strip pass has to run again after unescaping reveals them.
         raw = "&lt;p&gt;Cancer &amp;amp; AI&lt;/p&gt;&lt;p&gt;research&lt;/p&gt;"
-        self.assertEqual(ingest._clean_html_text(raw), "Cancer &amp; AI research")
+        self.assertEqual(ingest._clean_html_text(raw), "Cancer & AI research")
+
+    def test_double_encoded_nbsp_is_not_read_aloud(self):
+        # The 2026-12-19 draft read cms.gov's "Medicare&nbsp;Drug" aloud.
+        raw = "Medicare&amp;nbsp;Drug&amp;nbsp;Price Negotiation"
+        self.assertEqual(ingest._clean_html_text(raw), "Medicare Drug Price Negotiation")
+
+    def test_decoding_stops_after_three_passes(self):
+        self.assertEqual(ingest._clean_html_text("A &amp;amp;amp;amp; B"), "A &amp; B")
 
 
 class RecoverLinkFromCorruptedField(unittest.TestCase):
@@ -635,7 +746,42 @@ MEDRXIV_FIXTURE_NO_ABSTRACT = {
 }
 
 
+class PubmedIdentifiers(unittest.TestCase):
+    """Both PMID and DOI are kept for the show notes; the PMID stays the
+    dedup id so papers already aired don't look new."""
+
+    def test_pmid_and_doi_from_elocation_id(self):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace(
+            "<Article>", '<Article>\n<ELocationID EIdType="doi" ValidYN="Y">10.2196/12345</ELocationID>', 1)
+        item = ingest.parse_pubmed_efetch_xml(xml)[0]
+        self.assertEqual(item["doi"], "10.2196/12345")
+        self.assertEqual(item["id_hint"], f"pmid:{item['pmid']}")
+        self.assertTrue(item["url"].endswith(item["pmid"]))
+
+    def test_doi_from_article_id_list_when_no_elocation_id(self):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace(
+            "</PubmedArticle>",
+            '<PubmedData><ArticleIdList><ArticleId IdType="pubmed">1</ArticleId>'
+            '<ArticleId IdType="doi">10.1000/own</ArticleId></ArticleIdList></PubmedData></PubmedArticle>', 1)
+        self.assertEqual(ingest.parse_pubmed_efetch_xml(xml)[0]["doi"], "10.1000/own")
+
+    def test_a_cited_references_doi_is_not_taken(self):
+        xml = PUBMED_FIXTURE_NUMERIC_MONTH.replace(
+            "</PubmedArticle>",
+            '<PubmedData><ReferenceList><Reference><ArticleIdList>'
+            '<ArticleId IdType="doi">10.1000/cited</ArticleId></ArticleIdList></Reference></ReferenceList>'
+            '</PubmedData></PubmedArticle>', 1)
+        item = ingest.parse_pubmed_efetch_xml(xml)[0]
+        self.assertNotIn("doi", item)
+        self.assertIn("pmid", item)
+
+
 class ParseMedrxivJson(unittest.TestCase):
+    def test_doi_is_kept_as_a_field(self):
+        items = ingest.parse_medrxiv_json(MEDRXIV_FIXTURE)
+        self.assertEqual(items[0]["doi"], "10.1101/2026.08.15.26000001")
+        self.assertNotIn("pmid", items[0])
+
     def test_extracts_two_items(self):
         items = ingest.parse_medrxiv_json(MEDRXIV_FIXTURE)
         self.assertEqual(len(items), 2)
@@ -1003,6 +1149,64 @@ class ParseFdaMaudeJson(unittest.TestCase):
         self.assertEqual(items[0]["title"], "DREAM BAND/ OXI BAND ENSO SLEEP PPG — Other")
 
 
+class FetchRegulationsGovPageSize(unittest.TestCase):
+    """A live run (2026-12-17) with --max-results-per-source 3 got HTTP 400 from
+    regulations.gov, and the same source succeeded with 10. The request sent
+    page[size]=max_results verbatim, and the API's page size has a minimum of
+    5 (inferred from that pair of runs, not read from the docs). Clamp the
+    requested page size and trim the result back to what the caller asked for."""
+
+    @staticmethod
+    def _payload(n):
+        records = []
+        for k in range(n):
+            record = json.loads(json.dumps(REGULATIONS_GOV_FIXTURE["data"][0]))
+            record["id"] = f"FDA-2026-N-10100-{k:04d}"
+            records.append(record)
+        return {"data": records}
+
+    def _fetch(self, max_results, available=8):
+        body = json.dumps(self._payload(available)).encode("utf-8")
+
+        class Resp:
+            def __enter__(self_inner):
+                return self_inner
+
+            def __exit__(self_inner, *exc):
+                return False
+
+            def read(self_inner):
+                return body
+
+        with mock.patch.object(ingest.urllib.request, "urlopen", return_value=Resp()) as urlopen:
+            items = ingest.fetch_regulations_gov("clinical decision support", max_results=max_results)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(urlopen.call_args.args[0].full_url).query)
+        return items, int(query["page[size]"][0])
+
+    def test_small_request_is_raised_to_the_api_minimum_and_trimmed_back(self):
+        items, page_size = self._fetch(3)
+        self.assertEqual(page_size, 5)
+        self.assertEqual(len(items), 3)
+
+    def test_request_of_exactly_the_minimum_is_unchanged(self):
+        items, page_size = self._fetch(5)
+        self.assertEqual(page_size, 5)
+        self.assertEqual(len(items), 5)
+
+    def test_request_above_the_minimum_is_sent_as_is_and_not_trimmed(self):
+        items, page_size = self._fetch(7)
+        self.assertEqual(page_size, 7)
+        self.assertEqual(len(items), 7)
+
+    def test_request_above_the_api_maximum_is_capped(self):
+        items, page_size = self._fetch(1000)
+        self.assertEqual(page_size, 250)
+
+    def test_fewer_records_than_requested_are_all_returned(self):
+        items, page_size = self._fetch(3, available=2)
+        self.assertEqual(len(items), 2)
+
+
 class ParseRegulationsGovJson(unittest.TestCase):
     def test_extracts_two_records(self):
         items = ingest.parse_regulations_gov_json(REGULATIONS_GOV_FIXTURE)
@@ -1172,13 +1376,15 @@ class IngestFeedsIntoDownstreamModules(unittest.TestCase):
         source = self.source_registry.get_source(registry, "regulations_gov")
         self.assertEqual(source["category"], "regulatory")
 
-    def test_onc_astp_source_key_is_registered_in_the_real_config_as_regulatory_with_a_feed_url(self):
+    def test_onc_astp_source_key_is_registered_in_the_real_config_as_agency_blog_with_a_feed_url(self):
         # onc_astp is unlike the other three RSS sources: same parser, but
-        # category "regulatory" (not "industry_press"), since it's an
-        # agency's own blog, not third-party press coverage.
+        # its own category "agency_blog" (not "industry_press"), since it's
+        # an agency's own blog, not third-party press coverage. It was
+        # "regulatory" until the 2026-12-18 draft showed old blog posts
+        # outranking fresh news under the regulatory floor.
         registry = self.source_registry.load_registry(os.path.join(HERE, "..", "config", "sources.json"))
         source = self.source_registry.get_source(registry, "onc_astp")
-        self.assertEqual(source["category"], "regulatory")
+        self.assertEqual(source["category"], "agency_blog")
         self.assertIn("feed_url", source)
 
     def test_onc_astp_item_scores_against_the_real_registry_regulatory_category(self):

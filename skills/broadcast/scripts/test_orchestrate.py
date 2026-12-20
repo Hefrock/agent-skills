@@ -27,6 +27,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -213,6 +214,47 @@ class EmbedItemsTests(unittest.TestCase):
         self.assertEqual(len(result["items"]), len(result["embeddings"]))
         for item, emb in zip(result["items"], result["embeddings"]):
             self.assertEqual(emb, [float(item["title"][-1])])
+
+    def test_no_pacing_by_default(self):
+        items = [make_item("a", f"https://x/{i}", f"T{i}") for i in range(3)]
+        with mock.patch.object(orchestrate.time, "sleep") as sleep:
+            orchestrate.embed_items(items, "fake-key", embed_fn=lambda t, k: [1.0])
+        sleep.assert_not_called()
+
+    def test_delay_sleeps_between_calls_but_not_before_the_first_or_after_the_last(self):
+        items = [make_item("a", f"https://x/{i}", f"T{i}") for i in range(4)]
+        with mock.patch.object(orchestrate.time, "sleep") as sleep:
+            orchestrate.embed_items(items, "fake-key", embed_fn=lambda t, k: [1.0], delay_seconds=0.7)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.7, 0.7, 0.7])
+
+    def test_a_failed_item_still_counts_toward_pacing(self):
+        # the failed request still used a slot in the provider's window
+        items = [make_item("a", f"https://x/{i}", f"T{i}") for i in range(3)]
+
+        def embed_fn(text, key):
+            if text.startswith("T1"):
+                raise RuntimeError("boom")
+            return [1.0]
+
+        with mock.patch.object(orchestrate.time, "sleep") as sleep:
+            result = orchestrate.embed_items(items, "fake-key", embed_fn=embed_fn, delay_seconds=0.5)
+        self.assertEqual(len(result["failed"]), 1)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_run_episode_passes_the_embed_delay_through(self):
+        def fetch(source, n):
+            if source["key"] == "pubmed":
+                return [make_item("pubmed", "https://doi.org/10.1000/abc1", "FHIR interoperability advances clinical decision support")]
+            if source["key"] == "stat_news":
+                return [make_item("stat_news", "https://statnews.com/x", "Hospital adopts new scheduling software")]
+            return []
+
+        with mock.patch.object(orchestrate.time, "sleep") as sleep:
+            orchestrate.run_episode(
+                "2026-09-02", source_registry.load_registry(CONFIG_PATH), {"entries": []}, FakeEvidenceClient(), "fake-api-key",
+                fetch_fn=fetch, embed_fn=lambda t, k: [float(len(t)), 1.0, 2.0], text_only=True, embed_delay_seconds=0.25,
+            )
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.25])  # two items, so one pause
 
 
 class RunEpisodeWiring(unittest.TestCase):
@@ -691,7 +733,9 @@ class ReportJson(RunEpisodeWiring):
         self.assertIn("pubmed", util)
         self.assertIn("stat_news", util)
         self.assertEqual(util["pubmed"]["selected_top_three"], 1)
-        self.assertEqual(util["stat_news"]["selected_quick_hits"], 1)
+        # STAT news with no AI term or keyword: off topic for this show.
+        self.assertEqual(util["stat_news"]["off_topic"], 1)
+        self.assertEqual(util["stat_news"]["selected_total"], 0)
         # A source that never appeared in this run's fake_fetch_fn output
         # (e.g. arxiv) has no entry at all — see summarize_source_utilization's
         # own docstring for why this isn't faked as a zero-candidates row.
@@ -796,7 +840,7 @@ class TextOnlyAndCallCounts(RunEpisodeWiring):
              mock.patch.object(sys, "argv", ["orchestrate.py", "--data-dir", tmp, "--date", "2026-09-02", "--text-only"]), \
              mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}, clear=True), \
              mock.patch.object(orchestrate, "ingest_all", return_value={"items": items, "failed": []}), \
-             mock.patch.object(orchestrate, "embed_items", side_effect=lambda its, key, fn=None: {
+             mock.patch.object(orchestrate, "embed_items", side_effect=lambda its, key, fn=None, **kw: {
                  "items": its, "embeddings": [self._fake_embed_fn(i["title"], key) for i in its], "failed": []}), \
              mock.patch.object(orchestrate.evidence_pinning_client, "EvidencePinningClient", ClientCtx), \
              mock.patch.object(sys, "stdout", stdout):
@@ -946,6 +990,264 @@ class SynthCacheWiring(RunEpisodeWiring):
         self.assertEqual(calls["n"], first_run_calls * 2)
 
 
+class VoiceBackendCli(unittest.TestCase):
+    """--voice-backend edge: the free edge-tts voices (edge_voice.py) instead of
+    Gemini TTS. Drives main() with ingest, embeddings, the evidence server and
+    the voice functions faked, and records what run_episode() was given."""
+
+    ITEMS = [
+        make_item("pubmed", "https://doi.org/10.1000/abc1", "FHIR interoperability advances clinical decision support"),
+        make_item("stat_news", "https://statnews.com/x", "Hospital adopts new scheduling software"),
+    ]
+
+    @staticmethod
+    def _fake_wav(*args, **kwargs):
+        return orchestrate.audio_synth._pcm_to_wav(b"\x00\x00" * 2400)
+
+    def _main(self, argv, available=True, mp3=b"ID3fake-mp3", key="k"):
+        class ClientCtx(FakeEvidenceClient):
+            def __init__(self, store_path=None):
+                super().__init__()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_embed_items(items, key, fn=None, **kw):
+            embeddings = [[float(i + 1), 2.0 * i, 1.0] for i, _ in enumerate(items)]
+            return {"items": items, "embeddings": embeddings, "failed": []}
+
+        def check():
+            if not available:
+                raise orchestrate.edge_voice.VoiceBackendUnavailable("the edge voice backend needs the edge-tts package")
+
+        def encode(wav):
+            if isinstance(mp3, Exception):
+                raise mp3
+            return mp3
+
+        stderr = io.StringIO()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with mock.patch.object(sys, "argv", ["orchestrate.py", "--data-dir", tmp, "--date", "2026-09-02"] + argv), \
+             mock.patch.dict(os.environ, {"GEMINI_API_KEY": key} if key else {}, clear=True), \
+             mock.patch.object(orchestrate, "ingest_all", return_value={"items": list(self.ITEMS), "failed": []}), \
+             mock.patch.object(orchestrate, "embed_items", side_effect=fake_embed_items), \
+             mock.patch.object(orchestrate.evidence_pinning_client, "EvidencePinningClient", ClientCtx), \
+             mock.patch.object(orchestrate.edge_voice, "check_available", side_effect=check) as checked, \
+             mock.patch.object(orchestrate.edge_voice, "make_synth_fns", return_value=(self._fake_wav, self._fake_wav)), \
+             mock.patch.object(orchestrate.edge_voice, "wav_to_mp3", side_effect=encode), \
+             mock.patch.object(orchestrate, "run_episode", wraps=orchestrate.run_episode) as run_episode, \
+             mock.patch.object(orchestrate.time, "sleep"), \
+             mock.patch.object(sys, "stdout", io.StringIO()), \
+             mock.patch.object(sys, "stderr", stderr):
+            code = orchestrate.main()
+        episode_dir = os.path.join(tmp, "episodes", "2026-09-02")
+        report_path = os.path.join(episode_dir, "report.json")
+        report = None
+        if os.path.exists(report_path):
+            with open(report_path, encoding="utf-8") as f:
+                report = json.load(f)
+        return {"code": code, "run_episode": run_episode, "checked": checked, "stderr": stderr.getvalue(),
+                "report": report, "episode_dir": episode_dir, "data_dir": tmp}
+
+    def test_default_backend_is_gemini_with_its_pacing_and_cache(self):
+        r = self._main(["--text-only"])
+        kwargs = r["run_episode"].call_args.kwargs
+        self.assertEqual(kwargs["synth_delay_seconds"], orchestrate.DEFAULT_SYNTH_DELAY_SECONDS)
+        self.assertTrue(kwargs["synth_cache_dir"].endswith("audio_cache"))
+        self.assertNotIn("synth_fn", kwargs)
+        self.assertEqual(r["report"]["voice_backend"], "gemini")
+        r["checked"].assert_not_called()
+
+    def test_edge_backend_produces_wav_and_mp3_with_no_pacing_and_its_own_cache(self):
+        r = self._main(["--voice-backend", "edge", "--no-narration"])
+        self.assertEqual(r["code"], 0, r["stderr"])
+        kwargs = r["run_episode"].call_args.kwargs
+        self.assertIs(kwargs["synth_fn"], self._fake_wav)
+        self.assertIs(kwargs["synth_dialogue_fn"], self._fake_wav)
+        self.assertEqual(kwargs["synth_delay_seconds"], 0.0)
+        # a separate cache, so Gemini-voiced segments cached by text are never mixed into an edge episode
+        self.assertTrue(kwargs["synth_cache_dir"].endswith(os.path.join("audio_cache", "edge")))
+        self.assertTrue(os.path.exists(os.path.join(r["episode_dir"], "episode.wav")))
+        with open(os.path.join(r["episode_dir"], "episode.mp3"), "rb") as f:
+            self.assertEqual(f.read(), b"ID3fake-mp3")
+        self.assertEqual(r["report"]["voice_backend"], "edge")
+        self.assertEqual(r["report"]["episode_mp3_bytes"], len(b"ID3fake-mp3"))
+        self.assertTrue(r["report"]["episode_produced"])
+
+    def test_explicit_synth_delay_is_honored_for_edge(self):
+        r = self._main(["--voice-backend", "edge", "--no-narration", "--synth-delay-seconds", "2"])
+        self.assertEqual(r["run_episode"].call_args.kwargs["synth_delay_seconds"], 2.0)
+
+    def test_missing_edge_dependencies_stop_the_run_before_it_spends_anything(self):
+        r = self._main(["--voice-backend", "edge", "--no-narration"], available=False)
+        self.assertEqual(r["code"], 2)
+        self.assertIn("edge-tts", r["stderr"])
+        r["run_episode"].assert_not_called()
+
+    def test_text_only_and_dry_run_do_not_need_the_edge_dependencies(self):
+        for extra in (["--text-only"], ["--dry-run"]):
+            r = self._main(["--voice-backend", "edge"] + extra, available=False)
+            self.assertEqual(r["code"], 0, (extra, r["stderr"]))
+            r["checked"].assert_not_called()
+
+    def test_show_name_reaches_the_script_and_archive(self):
+        # the podcast is "AI Stylet"; the name is spoken in the intro and becomes part of each feed GUID
+        r = self._main(["--text-only", "--show-name", "AI Stylet"])
+        self.assertEqual(r["run_episode"].call_args.kwargs["show_name"], "AI Stylet")
+        with open(os.path.join(r["episode_dir"], "script.json"), encoding="utf-8") as f:
+            script = json.load(f)
+        self.assertEqual(script["show_name"], "AI Stylet")
+        self.assertIn("AI Stylet", script["segments"][0]["text"])
+        with open(os.path.join(r["data_dir"], "archive", "2026-09-02.md"), encoding="utf-8") as f:
+            self.assertTrue(f.readline().startswith("# AI Stylet"))
+
+    def test_show_name_default_is_unchanged(self):
+        r = self._main(["--text-only"])
+        self.assertEqual(r["run_episode"].call_args.kwargs["show_name"], "Healthcare AI Briefing")
+
+    def test_mp3_encode_failure_fails_the_run_and_is_reported(self):
+        r = self._main(["--voice-backend", "edge", "--no-narration"],
+                       mp3=orchestrate.edge_voice.VoiceBackendError("ffmpeg could not encode the episode as MP3: boom"))
+        self.assertEqual(r["code"], 1)
+        self.assertIn("boom", r["report"]["episode_mp3_error"])
+        self.assertTrue(os.path.exists(os.path.join(r["episode_dir"], "episode.wav")))
+        self.assertFalse(os.path.exists(os.path.join(r["episode_dir"], "episode.mp3")))
+
+
+class LexicalDedup(unittest.TestCase):
+    """--dedup-method lexical: duplicate detection by word fingerprints instead
+    of Gemini embeddings, so a run with free voices and no narration needs no
+    Google key at all."""
+
+    def setUp(self):
+        self.registry = source_registry.load_registry(CONFIG_PATH)
+
+    @staticmethod
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("lexical dedup must not call the embedding service")
+
+    def _fetch(self, source, n):
+        if source["key"] == "pubmed":
+            return [make_item("pubmed", "https://doi.org/10.1000/abc1", "FHIR interoperability advances clinical decision support")]
+        if source["key"] == "stat_news":
+            # the same story twice, at two URLs: only similarity can catch this
+            return [make_item("stat_news", "https://statnews.com/a", "Hospital adopts new scheduling software"),
+                    make_item("stat_news", "https://statnews.com/b", "Hospital adopts new scheduling software")]
+        return []
+
+    def _run(self, **kwargs):
+        return orchestrate.run_episode("2026-09-02", self.registry, {"entries": []}, FakeEvidenceClient(), None,
+                                       fetch_fn=self._fetch, text_only=True, **kwargs)
+
+    def test_lexical_makes_no_embedding_calls_and_says_so(self):
+        result = self._run(dedup_method="lexical", embed_fn=self._forbidden)
+        self.assertEqual(result["call_counts"]["embed"], 0)
+        self.assertEqual(result["dedup_method"], "lexical")
+        self.assertTrue(result["qa_result"]["passed"], result["qa_result"]["checks"])
+
+    def test_lexical_catches_the_same_story_at_two_urls(self):
+        result = self._run(dedup_method="lexical")
+        self.assertEqual(len(result["rank_result"]["dropped_duplicates"]), 1)
+
+    def test_report_lists_each_dropped_duplicate_and_what_it_matched(self):
+        result = self._run(dedup_method="lexical")
+        report = orchestrate._report_json(result)
+        self.assertEqual(report["dropped_duplicates_count"], 1)
+        [row] = report["dropped_duplicates"]
+        self.assertEqual(row["source_key"], "stat_news")
+        self.assertEqual(row["url"], "https://statnews.com/b")
+        self.assertEqual(row["title"], "Hospital adopts new scheduling software")
+        self.assertEqual(row["matched_title"], "Hospital adopts new scheduling software")
+        self.assertEqual(row["match"], "similarity")
+        self.assertGreaterEqual(row["similarity"], 0.8)
+
+    def test_report_counts_and_lists_already_aired_stories(self):
+        first = self._run(dedup_method="lexical")
+        second = orchestrate.run_episode("2026-09-03", self.registry, first["rank_result"]["store"], FakeEvidenceClient(), None,
+                                         fetch_fn=self._fetch, text_only=True, dedup_method="lexical")
+        report = orchestrate._report_json(second)
+        # Only the PubMed story aired on day 1: the STAT story has no AI term
+        # or keyword, so it is off topic on both days and never airs.
+        # (A copy at a second URL being blocked as aired is covered in
+        # test_rank.RankStoriesNoRepeats.)
+        self.assertEqual(report["already_aired_count"], 1)
+        self.assertEqual([r["title"] for r in report["already_aired"]],
+                         ["FHIR interoperability advances clinical decision support"])
+        self.assertEqual(report["top_three_count"] + report["quick_hits_count"], 0)
+
+    def test_report_counts_and_lists_off_topic_stories(self):
+        result = self._run(dedup_method="lexical")
+        report = orchestrate._report_json(result)
+        # "Hospital adopts new scheduling software" is STAT news with no AI
+        # term or keyword; its second URL is dropped as a duplicate first.
+        self.assertEqual(report["off_topic_count"], 1)
+        self.assertEqual(report["off_topic"][0]["title"], "Hospital adopts new scheduling software")
+
+    def test_dry_run_estimates_no_embedding_calls_for_lexical(self):
+        result = self._run(dedup_method="lexical", dry_run=True)
+        self.assertEqual(result["embed_calls_estimate"], 0)
+
+    def test_unknown_method_is_an_error(self):
+        with self.assertRaises(ValueError):
+            self._run(dedup_method="psychic")
+
+    def test_compare_reports_both_methods_on_the_same_items(self):
+        fake_embed = lambda text, key: [1.0, float(len(text) % 7), 0.5]  # noqa: E731
+        result = self._run(embed_fn=fake_embed, dedup_compare=True)
+        comparison = result["dedup_comparison"]
+        self.assertEqual(comparison["pairs"], 3)  # three ingested items
+        self.assertEqual({row["threshold"] for row in comparison["lexical"]}, {0.5, 0.6, 0.7, 0.8, 0.9})
+        self.assertEqual(result["dedup_method"], "embedding")
+        self.assertIn("dedup_comparison", orchestrate._report_json(result))
+
+    def test_compare_is_skipped_under_lexical(self):
+        result = self._run(dedup_method="lexical", dedup_compare=True)
+        self.assertIsNone(result["dedup_comparison"])
+
+
+class KeyGate(VoiceBackendCli):
+    """GEMINI_API_KEY is required only for what actually uses it: embedding
+    dedup, Gemini narration, Gemini TTS."""
+
+    def _main_without_key(self, argv):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return self._main(argv, key=None)
+
+    def test_free_voices_without_narration_and_lexical_dedup_need_no_key(self):
+        r = self._main(["--voice-backend", "edge", "--no-narration", "--dedup-method", "lexical"], key=None)
+        self.assertEqual(r["code"], 0, r["stderr"])
+        self.assertEqual(r["report"]["dedup_method"], "lexical")
+
+    def test_text_only_with_lexical_needs_no_key(self):
+        r = self._main(["--text-only", "--dedup-method", "lexical"], key=None)
+        self.assertEqual(r["code"], 0, r["stderr"])
+
+    def test_embedding_dedup_still_needs_the_key(self):
+        r = self._main(["--text-only"], key=None)
+        self.assertEqual(r["code"], 2)
+        self.assertIn("embeddings", r["stderr"])
+
+    def test_narration_still_needs_the_key(self):
+        r = self._main(["--voice-backend", "edge", "--dedup-method", "lexical"], key=None)
+        self.assertEqual(r["code"], 2)
+        self.assertIn("narration", r["stderr"])
+
+    def test_gemini_voices_still_need_the_key(self):
+        r = self._main(["--no-narration", "--dedup-method", "lexical"], key=None)
+        self.assertEqual(r["code"], 2)
+        self.assertIn("TTS", r["stderr"])
+
+    def test_cli_passes_method_and_compare_through(self):
+        r = self._main(["--text-only", "--dedup-compare"])
+        kwargs = r["run_episode"].call_args.kwargs
+        self.assertEqual(kwargs["dedup_method"], "embedding")
+        self.assertTrue(kwargs["dedup_compare"])
+
+
 class MainApiKeyGate(unittest.TestCase):
     """main()'s own GEMINI_API_KEY gate — the CLI wiring layer, distinct
     from run_episode()'s dry_run branch (already proven above, via the
@@ -988,6 +1290,40 @@ class MainApiKeyGate(unittest.TestCase):
         self.assertEqual(exit_code, 2)
         self.assertIn("GEMINI_API_KEY", stderr)
         fake_run_episode.assert_not_called()
+
+    def _embed_delay_seen_by_main(self, extra_argv):
+        seen = {}
+
+        def fake_embed_items(items, key, fn=None, **kw):
+            seen.update(kw)
+            return {"items": [], "embeddings": [], "failed": []}
+
+        class ClientCtx(FakeEvidenceClient):
+            def __init__(self, store_path=None):
+                super().__init__()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(sys, "argv", ["orchestrate.py", "--data-dir", tmp, "--date", "2026-09-02", "--text-only"] + extra_argv), \
+             mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}, clear=True), \
+             mock.patch.object(orchestrate, "ingest_all", return_value={"items": [], "failed": []}), \
+             mock.patch.object(orchestrate, "embed_items", side_effect=fake_embed_items), \
+             mock.patch.object(orchestrate.evidence_pinning_client, "EvidencePinningClient", ClientCtx), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            orchestrate.main()
+        return seen.get("delay_seconds")
+
+    def test_cli_paces_embeddings_by_default(self):
+        self.assertEqual(self._embed_delay_seen_by_main([]), orchestrate.DEFAULT_EMBED_DELAY_SECONDS)
+        self.assertGreater(orchestrate.DEFAULT_EMBED_DELAY_SECONDS, 0)
+
+    def test_cli_embed_delay_can_be_turned_off(self):
+        self.assertEqual(self._embed_delay_seen_by_main(["--embed-delay-seconds", "0"]), 0.0)
 
     def test_text_only_flag_is_passed_through_to_run_episode(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -368,3 +368,6 @@ jobs:
 
       - name: broadcast — weekly_grounding.py regression suite (stdlib unittest)
         run: python skills/broadcast/scripts/test_weekly_grounding.py
+
+      - name: broadcast — edge_voice.py regression suite (stdlib unittest; the real-ffmpeg test skips where ffmpeg is absent)
+        run: python skills/broadcast/scripts/test_edge_voice.py

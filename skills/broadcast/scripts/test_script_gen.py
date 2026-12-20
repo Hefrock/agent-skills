@@ -62,6 +62,133 @@ class FormatDateForSpeech(unittest.TestCase):
         self.assertEqual(script_gen._format_date_for_speech("2026-09-21"), "September 21, 2026")
 
 
+LONG_ABSTRACT = " ".join(f"Sentence number {i} has exactly eight words here." for i in range(1, 41))  # 40 x 8 = 320 words
+
+
+class LeadSentences(unittest.TestCase):
+    """The first real episode ran 24 minutes: quick hits read whole PubMed
+    abstracts (214-446 words each). The spoken text now keeps the source's
+    own leading sentences, whole, up to a word budget."""
+
+    def test_short_text_is_unchanged(self):
+        self.assertEqual(script_gen._lead_sentences("One. Two three.", 60), "One. Two three.")
+
+    def test_keeps_whole_sentences_within_the_budget(self):
+        out = script_gen._lead_sentences(LONG_ABSTRACT, 20)
+        self.assertEqual(out, "Sentence number 1 has exactly eight words here. Sentence number 2 has exactly eight words here.")
+
+    def test_never_cuts_mid_sentence_even_when_the_first_is_too_long(self):
+        first = " ".join(["word"] * 90) + "."
+        self.assertEqual(script_gen._lead_sentences(first + " Next one.", 60), first)
+
+    def test_abbreviations_followed_by_lowercase_do_not_split(self):
+        text = "U.S. non-federal acute care hospitals made progress. Second sentence here."
+        self.assertEqual(script_gen._lead_sentences(text, 8), "U.S. non-federal acute care hospitals made progress.")
+
+    def test_output_is_a_verbatim_prefix_of_the_source(self):
+        out = script_gen._lead_sentences(LONG_ABSTRACT, 60)
+        self.assertTrue(LONG_ABSTRACT.startswith(out))
+
+
+class ClosingSentences(unittest.TestCase):
+    """Research abstracts open with background and end with the finding.
+    On the 2026-12-18 quick hits, the closing sentences carried the result
+    in 5 of 7; the opening sentences in none."""
+
+    def test_keeps_whole_closing_sentences_within_the_budget(self):
+        out = script_gen._closing_sentences(LONG_ABSTRACT, 20)
+        self.assertEqual(out, "Sentence number 39 has exactly eight words here. Sentence number 40 has exactly eight words here.")
+
+    def test_never_cuts_mid_sentence_even_when_the_last_is_too_long(self):
+        last = "Word " + " ".join(["word"] * 89) + "."
+        self.assertEqual(script_gen._closing_sentences("First one. " + last, 60), last)
+
+    def test_short_text_is_unchanged(self):
+        self.assertEqual(script_gen._closing_sentences("One. Two three.", 60), "One. Two three.")
+
+    def test_output_is_a_verbatim_suffix_of_the_source(self):
+        out = script_gen._closing_sentences(LONG_ABSTRACT, 60)
+        self.assertTrue(LONG_ABSTRACT.endswith(out))
+
+
+class SpokenLength(unittest.TestCase):
+    def _text(self, segment_type, summary, source_key="pubmed", **kwargs):
+        item = make_item("c1", title="T", summary=summary, source_key=source_key)
+        pinned = {"pinned": [make_pinned_entry(item)]}
+        rr = make_rank_result(top_three=[item]) if segment_type == "top_three_item" else make_rank_result(quick_hits=[item])
+        result = script_gen.generate_script(rr, pinned, REGISTRY, "2026-09-02", **kwargs)
+        [seg] = [s for s in result["segments"] if s["segment_type"] == segment_type]
+        return seg["text"]
+
+    def test_research_quick_hit_reads_its_closing_sentences(self):
+        text = self._text("quick_hits_item", LONG_ABSTRACT)
+        self.assertTrue(text.startswith("T. Sentence number 34 has"), text[:60])
+        self.assertNotIn("Sentence number 33 has", text)
+        self.assertTrue(text.endswith("Sentence number 40 has exactly eight words here. Source: PubMed / NCBI E-utilities."))
+
+    def test_research_top_story_gets_a_larger_budget(self):
+        text = self._text("top_three_item", LONG_ABSTRACT)
+        self.assertIn("Sentence number 26 has", text)
+        self.assertNotIn("Sentence number 25 has", text)
+
+    def test_preprint_reads_its_closing_sentences_too(self):
+        registry = {**REGISTRY, "categories": {**REGISTRY["categories"], "preprint": {"authority_floor": 0.5, "half_life_days": 7}},
+                    "sources": REGISTRY["sources"] + [{"key": "arxiv", "name": "arXiv", "category": "preprint"}]}
+        item = make_item("c1", title="T", summary=LONG_ABSTRACT, source_key="arxiv")
+        result = script_gen.generate_script(make_rank_result(quick_hits=[item]), {"pinned": [make_pinned_entry(item)]}, registry, "2026-09-02")
+        self.assertIn("Sentence number 40 has", result["segments"][-2]["text"])
+
+    def test_news_quick_hit_reads_its_opening_sentences(self):
+        text = self._text("quick_hits_item", LONG_ABSTRACT, source_key="stat_news")
+        self.assertIn("Sentence number 7 has", text)
+        self.assertNotIn("Sentence number 8 has", text)
+        self.assertTrue(text.endswith("Source: STAT News."))
+
+    def test_news_top_story_gets_a_larger_budget(self):
+        text = self._text("top_three_item", LONG_ABSTRACT, source_key="stat_news")
+        self.assertIn("Sentence number 15 has", text)
+        self.assertNotIn("Sentence number 16 has", text)
+
+    def test_title_ending_in_a_question_mark_gets_no_extra_period(self):
+        item = make_item("c1", title="One if by FHIR, two if by TEFCA?", summary="Short.")
+        pinned = {"pinned": [make_pinned_entry(item)]}
+        result = script_gen.generate_script(make_rank_result(top_three=[item]), pinned, REGISTRY, "2026-09-02")
+        self.assertTrue(result["segments"][2]["text"].startswith("One if by FHIR, two if by TEFCA? Short."))
+
+    def test_budgets_are_parameters(self):
+        text = self._text("quick_hits_item", LONG_ABSTRACT, source_key="stat_news", quick_hit_max_words=16)
+        self.assertIn("Sentence number 2 has", text)
+        self.assertNotIn("Sentence number 3 has", text)
+
+
+class SourceLine(unittest.TestCase):
+    def _story_text(self, **item_kwargs):
+        item = make_item("c1", **{"title": "T", "summary": "Short.", **item_kwargs})
+        pinned = {"pinned": [make_pinned_entry(item)]}
+        result = script_gen.generate_script(make_rank_result(top_three=[item]), pinned, REGISTRY, "2026-09-02")
+        return result["segments"][2]["text"]
+
+    def test_journal_is_named_instead_of_the_database(self):
+        item = make_item("c1", title="T", summary="Short.")
+        item["journal"] = "JMIR formative research"
+        pinned = {"pinned": [make_pinned_entry(item)]}
+        result = script_gen.generate_script(make_rank_result(quick_hits=[item]), pinned, REGISTRY, "2026-09-02")
+        self.assertTrue(result["segments"][-2]["text"].endswith("Short. Published in JMIR formative research."))
+
+    def test_no_journal_keeps_the_source_name(self):
+        self.assertTrue(self._story_text().endswith("Short. Source: PubMed / NCBI E-utilities."))
+
+    def test_summary_without_closing_punctuation_gets_a_period(self):
+        # 2026-12-19: "Regulated product: Biologics Source: FDA Guidance Documents."
+        text = self._story_text(summary="Regulated product: Biologics")
+        self.assertTrue(text.endswith("Regulated product: Biologics. Source: PubMed / NCBI E-utilities."))
+
+    def test_summary_that_repeats_the_title_is_not_read(self):
+        # cms.gov's description is often the title again.
+        text = self._story_text(title="Final Guidance for 2028", summary="Final  Guidance for 2028")
+        self.assertEqual(text, "Final Guidance for 2028. Source: PubMed / NCBI E-utilities.")
+
+
 class GenerateScript(unittest.TestCase):
     def test_intro_and_outro_always_present(self):
         result = script_gen.generate_script(make_rank_result(), {"pinned": []}, REGISTRY, "2026-09-02")

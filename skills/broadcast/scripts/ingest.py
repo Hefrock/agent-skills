@@ -147,14 +147,15 @@ _MONTH_NAMES = {
 }
 
 
-def normalize_item(source_key: str, title: str, url: str, published_date: str, summary: str, id_hint: str | None = None) -> dict:
+def normalize_item(source_key: str, title: str, url: str, published_date: str, summary: str, id_hint: str | None = None,
+                   journal: str | None = None, pmid: str | None = None, doi: str | None = None) -> dict:
     """The common shape every adapter produces. published_date must be an
     ISO YYYY-MM-DD string — every downstream consumer (source_registry's
     age-based scoring, dedup_store's date comparisons) assumes that format
     and will raise on anything else, deliberately, rather than silently
     mis-parsing a locale-specific date string."""
     date.fromisoformat(published_date)  # raises ValueError if malformed — fail here, not three stages downstream
-    return {
+    item = {
         "source_key": source_key,
         "title": title.strip(),
         "url": url,
@@ -162,6 +163,18 @@ def normalize_item(source_key: str, title: str, url: str, published_date: str, s
         "published_date": published_date,
         "summary": summary.strip(),
     }
+    # Only PubMed has a journal, and only PubMed and medRxiv carry a PMID or
+    # DOI; other sources' items keep the original shape. Both identifiers
+    # are kept for the show notes (archive.py) whenever the source has them;
+    # id_hint stays the one used for dedup, so a PubMed paper's canonical
+    # id is still its PMID and nothing already aired looks new.
+    if journal:
+        item["journal"] = journal.strip()
+    if pmid:
+        item["pmid"] = pmid.strip()
+    if doi:
+        item["doi"] = doi.strip()
+    return item
 
 
 # ── PubMed (NCBI E-utilities) ────────────────────────────────────────────
@@ -198,6 +211,40 @@ def _parse_pubmed_date(block: str) -> str | None:
         return date(year, month, 1).isoformat()  # e.g. a nonexistent day for that month
 
 
+def _xml_field_text(raw: str) -> str:
+    """Plain text from a regex-captured XML field (PubMed, arXiv): strip
+    real markup tags FIRST, then decode entities, and never strip again.
+    PubMed abstracts arrive entity-escaped, often twice ("P&amp;lt;.001",
+    "Migr&amp;#xe4;ne"), and the first real episode read those aloud.
+    Decoding repeats until the text stops changing (at most 3 passes).
+    Unlike _clean_html_text() for RSS, nothing is stripped after decoding:
+    a decoded "n<5 ... n>10" would otherwise look like a tag and be eaten."""
+    text = re.sub(r"<[^>]+>", "", raw)
+    for _ in range(3):
+        decoded = html.unescape(text)
+        if decoded == text:
+            break
+        text = decoded
+    return re.sub(r"\s+", " ", text).strip()
+
+
+_PUBMED_ELOCATION_DOI = re.compile(r'<ELocationID[^>]*EIdType="doi"[^>]*>(.*?)</ELocationID>', re.DOTALL)
+_PUBMED_ARTICLE_ID_DOI = re.compile(r'<ArticleId[^>]*IdType="doi"[^>]*>(.*?)</ArticleId>', re.DOTALL)
+
+
+def _pubmed_doi(article: str) -> str | None:
+    """The article's own DOI: <Article><ELocationID EIdType="doi"> first,
+    then <PubmedData><ArticleIdList>. Only the part before <ReferenceList>
+    is searched, because each cited reference carries its own
+    <ArticleIdList> with the cited paper's DOI."""
+    own_record = article.split("<ReferenceList", 1)[0]
+    match = _PUBMED_ELOCATION_DOI.search(own_record) or _PUBMED_ARTICLE_ID_DOI.search(own_record)
+    if not match:
+        return None
+    doi = _xml_field_text(match.group(1))
+    return doi or None
+
+
 def parse_pubmed_efetch_xml(xml: str) -> list[dict]:
     articles = re.findall(r"<PubmedArticle>.*?</PubmedArticle>", xml, re.DOTALL)
     items = []
@@ -208,10 +255,19 @@ def parse_pubmed_efetch_xml(xml: str) -> list[dict]:
             continue  # malformed record — skip it rather than crash the whole batch
 
         pmid = pmid_match.group(1)
-        title = re.sub(r"<[^>]+>", "", title_match.group(1)).strip()
+        title = _xml_field_text(title_match.group(1))
+
+        # The journal's full name, from <Journal><Title> only (a <Book> or
+        # other record part can also carry a <Title>). Spoken in place of
+        # the database name: "Published in JMIR formative research."
+        journal_block = re.search(r"<Journal>(.*?)</Journal>", article, re.DOTALL)
+        journal_title = re.search(r"<Title>(.*?)</Title>", journal_block.group(1), re.DOTALL) if journal_block else None
+        journal = _xml_field_text(journal_title.group(1)) if journal_title else None
+
+        doi = _pubmed_doi(article)
 
         abstract_parts = re.findall(r"<AbstractText[^>]*>(.*?)</AbstractText>", article, re.DOTALL)
-        summary = " ".join(re.sub(r"<[^>]+>", "", p).strip() for p in abstract_parts)
+        summary = " ".join(_xml_field_text(p) for p in abstract_parts).strip()
 
         # Prefer the electronic ArticleDate (when a preprint-style dated
         # e-pub exists); fall back to the Journal/JournalIssue PubDate.
@@ -229,6 +285,9 @@ def parse_pubmed_efetch_xml(xml: str) -> list[dict]:
             published_date=published,
             summary=summary,
             id_hint=f"pmid:{pmid}",
+            journal=journal,
+            pmid=pmid,
+            doi=doi,
         ))
     return items
 
@@ -267,8 +326,8 @@ def parse_arxiv_atom_xml(xml: str) -> list[dict]:
             continue  # malformed entry — skip it rather than crash the whole batch
 
         arxiv_url = id_match.group(1).strip()
-        title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", title_match.group(1))).strip()
-        summary = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", summary_match.group(1))).strip() if summary_match else ""
+        title = _xml_field_text(title_match.group(1))
+        summary = _xml_field_text(summary_match.group(1)) if summary_match else ""
 
         items.append(normalize_item(
             source_key="arxiv",
@@ -318,9 +377,47 @@ def _clean_html_text(raw: str) -> str:
     if cdata_match:
         text = cdata_match.group(1)
     text = re.sub(r"<[^>]+>", " ", text)
-    text = html.unescape(text)
-    text = re.sub(r"<[^>]+>", " ", text)
+    # cms.gov sometimes encodes twice: "&amp;nbsp;" decodes once to a
+    # literal "&nbsp;", which the 2026-12-19 draft read aloud. Decode until
+    # the text stops changing (at most 3 passes), stripping revealed tags
+    # after each pass.
+    for _ in range(3):
+        decoded = html.unescape(text)
+        if decoded == text:
+            break
+        text = re.sub(r"<[^>]+>", " ", decoded)
     return re.sub(r"\s+", " ", text).strip()
+
+
+_WORDPRESS_FOOTER = re.compile(r"\s*The post .+? appeared first on .+?\s*\.?\s*$")
+_TRAILING_BRACKETED_ELLIPSIS = re.compile(r"\s*\[(?:…|\.\.\.)\]\s*$")
+# HIT Consultant opens every excerpt with "What You Should Know" and ends it
+# with "... Read More" (a link); STAT marks paywalled titles "STAT+:". All
+# three were read aloud in the 2026-12-18 draft.
+_LEADING_WHAT_YOU_SHOULD_KNOW = re.compile(r"^What You Should Know\s*[:\-–—]?\s*")
+_TRAILING_READ_MORE = re.compile(r"\s*(?:\.\.\.|…)?\s*Read More\s*$")
+_STAT_PLUS = re.compile(r"\bSTAT\+:\s*")
+
+
+def _strip_feed_boilerplate(summary: str) -> str:
+    """WordPress feeds (onc_astp, hit_consultant) end every excerpt with
+    "[…] The post <title> appeared first on <blog>." The first real
+    episode read that footer aloud three times. Remove the footer (only
+    at the very end), then turn a trailing "[…]" into a plain "…"."""
+    summary = _WORDPRESS_FOOTER.sub("", summary)
+    summary = _TRAILING_BRACKETED_ELLIPSIS.sub("…", summary).strip()
+    summary = _LEADING_WHAT_YOU_SHOULD_KNOW.sub("", summary)
+    if _TRAILING_READ_MORE.search(summary):
+        summary = _TRAILING_READ_MORE.sub("", summary).strip()
+        # A cut-off excerpt keeps a plain "…" so it is heard as unfinished.
+        if summary and summary[-1] not in ".!?…\"”’":
+            summary += "…"
+    return summary.strip()
+
+
+def _strip_title_markers(title: str) -> str:
+    """Remove STAT's "STAT+:" paywall marker from a title."""
+    return _STAT_PLUS.sub("", title).strip()
 
 
 def _parse_rss_pubdate(raw: str) -> str | None:
@@ -398,11 +495,11 @@ def parse_rss_xml(xml: str, source_key: str) -> list[dict]:
             url = _clean_html_text(link_raw)
 
         description_match = re.search(r"<description>(.*?)</description>", item_xml, re.DOTALL)
-        summary = _clean_html_text(description_match.group(1)) if description_match else ""
+        summary = _strip_feed_boilerplate(_clean_html_text(description_match.group(1))) if description_match else ""
 
         items.append(normalize_item(
             source_key=source_key,
-            title=_clean_html_text(title_match.group(1)),
+            title=_strip_title_markers(_clean_html_text(title_match.group(1))),
             url=url,
             published_date=published,
             summary=summary,
@@ -458,6 +555,7 @@ def parse_medrxiv_json(payload: dict) -> list[dict]:
             published_date=published_date,
             summary=record.get("abstract", ""),
             id_hint=f"doi:{doi}",
+            doi=doi,
         ))
     return items
 
@@ -623,13 +721,22 @@ def parse_regulations_gov_json(payload: dict) -> list[dict]:
     return items
 
 
+# The API rejects a page size below 5 with HTTP 400 (a live run on 2026-12-17
+# with --max-results-per-source 3 got a 400, and the same source succeeded
+# with 10; the minimum is inferred from that pair of runs, not read from the
+# docs) and documents a maximum of 250.
+REGULATIONS_GOV_MIN_PAGE_SIZE = 5
+REGULATIONS_GOV_MAX_PAGE_SIZE = 250
+
+
 def fetch_regulations_gov(query: str, days: int = 30, max_results: int = 20, api_key: str | None = None) -> list[dict]:
     since = (date.today() - timedelta(days=days)).isoformat()
+    page_size = min(max(max_results, REGULATIONS_GOV_MIN_PAGE_SIZE), REGULATIONS_GOV_MAX_PAGE_SIZE)
     params = {
         "filter[searchTerm]": query,
         "filter[postedDate][ge]": since,
         "sort": "-postedDate",
-        "page[size]": str(max_results),
+        "page[size]": str(page_size),
     }
     url = f"https://api.regulations.gov/v4/documents?{urllib.parse.urlencode(params)}"
     # DEMO_KEY (10 req/hr, no registration) confirmed live to work — see
@@ -638,7 +745,8 @@ def fetch_regulations_gov(query: str, days: int = 30, max_results: int = 20, api
     request = urllib.request.Request(url, headers={"X-Api-Key": api_key or "DEMO_KEY"})
     with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_S) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
-    return parse_regulations_gov_json(payload)
+    # honor the caller's cap even when the page size had to be raised to the minimum
+    return parse_regulations_gov_json(payload)[:min(max_results, REGULATIONS_GOV_MAX_PAGE_SIZE)]
 
 
 # ── FDA MAUDE (device adverse events) ──────────────────────────────────────

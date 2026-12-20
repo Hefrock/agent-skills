@@ -10,6 +10,27 @@ name: broadcast live text-only check
 #      TTS. report.json's call_counts is printed to the run summary.)
 #   3. Does the evidence server's Crossref retraction classifier agree with
 #      Crossref's real response for a known-retracted paper (Wakefield 1998)?
+#   4. Does the free edge-tts voice service work from a GitHub runner, for both
+#      host voices? (One sentence each, no key needed; also reports whether
+#      ffmpeg/ffprobe are installed on the runner.) Results are written as
+#      workflow annotations as well as the run summary, because annotations can
+#      be read through the check-runs API and the summary page cannot. Every
+#      check above does the same: one annotation per result (notice when it is
+#      fine, warning or error when it is not), so a green run can be told apart
+#      from a run where a continue-on-error step quietly failed.
+#   5. Does the free voice service hold up for a whole daily episode, not just
+#      one sentence? (A burst of consecutive daily-length segments with no
+#      pacing, the worst case; reports failures, throttling and real pace.)
+#   6. Does ffmpeg install on the runner, and does it decode real edge-tts MP3s
+#      into the 24 kHz mono audio our assembler expects? (The runner has no
+#      ffmpeg by default.)
+#   7. How long would a day's episode be? (Word counts of the real archive and
+#      the real script, at the measured 160 words per minute.)
+#   8. Does a real episode come out end to end with the free voices? (Opt-in,
+#      off by default: a full orchestrate.py run with --voice-backend edge
+#      --no-narration, ~100 more embedding calls, MP3 in the run's artifact.
+#      This repo holds tooling only; the podcast's real episodes are produced
+#      and published in Hefrock/AI_Stylet.)
 #
 # Deliberately separate from broadcast-live-smoke-test.yml and
 # broadcast-scheduled.yml: both of those run a full episode (narration + TTS),
@@ -31,17 +52,34 @@ on:
         description: "Also check the Crossref retraction classifier against the Wakefield 1998 DOI"
         default: true
         type: boolean
+      check_edge_tts:
+        description: "Also check the free edge-tts voice service (one sentence per host voice; no key needed)"
+        default: true
+        type: boolean
+      check_edge_burst:
+        description: "Also run the edge-tts burst test and the ffmpeg install and decode check (no key needed)"
+        default: true
+        type: boolean
+      edge_episode:
+        description: "Also produce a test episode with the free voices (tooling check only; real episodes are made in AI_Stylet; about 100 more embedding calls)"
+        default: false
+        type: boolean
+      burst_segments:
+        description: "Segments in the burst test (about 150 words each; a daily episode is roughly 10 to 14)"
+        default: "12"
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   live-text-only:
-    name: dry run, text-only run, Crossref check
+    name: dry run, text-only run, Crossref check, edge-tts check
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       MAX_RESULTS: ${{ inputs.max_results_per_source }}
+      BURST_SEGMENTS: ${{ inputs.burst_segments }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -68,6 +106,10 @@ jobs:
           case "$MAX_RESULTS" in
             ''|*[!0-9]*) echo "max_results_per_source must be a whole number, got: '$MAX_RESULTS'"; exit 1 ;;
           esac
+          case "$BURST_SEGMENTS" in
+            ''|*[!0-9]*) echo "burst_segments must be a whole number, got: '$BURST_SEGMENTS'"; exit 1 ;;
+          esac
+          if [ "$BURST_SEGMENTS" -lt 1 ] || [ "$BURST_SEGMENTS" -gt 60 ]; then echo "burst_segments must be 1 to 60, got: $BURST_SEGMENTS"; exit 1; fi
 
       - name: Dry run (live ingest only; makes no Gemini calls)
         run: |
@@ -90,8 +132,10 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           REGULATIONS_GOV_API_KEY: ${{ secrets.REGULATIONS_GOV_API_KEY }}
         run: |
-          python skills/broadcast/scripts/orchestrate.py --data-dir "$DATA_DIR/run" --text-only \
-            --max-results-per-source "$MAX_RESULTS"
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          python skills/broadcast/scripts/orchestrate.py --data-dir "$DATA_DIR/run" --text-only --dedup-compare \
+            --max-results-per-source "$MAX_RESULTS" 2>&1 | tee "$RUNNER_TEMP/out/text-only.log"
 
       - name: Crossref retraction classifier vs. a known-retracted paper
         id: crossref
@@ -102,14 +146,28 @@ jobs:
           import fs from "node:fs";
           import { classifyCrossrefWork } from "./mcp/evidence-pinning/dist/decay.js";
 
+          // Annotations are readable through the check-runs API; the summary page is not.
+          const esc = (s) => String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+          const annotate = (level, message) => console.log(`::${level} title=Crossref check::${esc(message)}`);
+          const summary = (lines) => fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+
           const doi = "10.1016/S0140-6736(97)11096-0"; // Wakefield et al. 1998, retracted 2010
-          const res = await fetch(`https://api.crossref.org/works/${encodeURIComponent(doi)}`, {
-            headers: { "User-Agent": "agent-skills-broadcast-live-check (github.com/Hefrock/agent-skills)" },
-          });
           const lines = ["## Crossref retraction check", ""];
+          let res;
+          try {
+            res = await fetch(`https://api.crossref.org/works/${encodeURIComponent(doi)}`, {
+              headers: { "User-Agent": "agent-skills-broadcast-live-check (github.com/Hefrock/agent-skills)" },
+            });
+          } catch (e) {
+            lines.push(`Fetch failed: ${e}`);
+            summary(lines);
+            annotate("error", `fetch failed: ${e}`);
+            process.exit(1);
+          }
           if (!res.ok) {
             lines.push(`Crossref returned HTTP ${res.status}; nothing to compare.`);
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+            summary(lines);
+            annotate("error", `Crossref returned HTTP ${res.status}; nothing to compare`);
             process.exit(1);
           }
           const json = await res.json();
@@ -128,37 +186,363 @@ jobs:
               ? "Classifier agrees with Crossref for this paper."
               : "**Classifier did NOT report this known-retracted paper as retracted.** Read the fields above before trusting check_source_decay.",
           );
-          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          summary(lines);
           fs.writeFileSync(`${process.env.RUNNER_TEMP}/out/crossref.json`, JSON.stringify({ doi, verdict, update_to: m["update-to"] ?? null, updated_by: m["updated-by"] ?? null, relation: m.relation ?? null }, null, 2));
-          if (verdict.status !== "retracted") process.exit(1);
+
+          const types = (v) => (Array.isArray(v) ? v.map((u) => u?.type ?? "?").join(",") || "empty" : "absent");
+          const relationKeys = Object.keys(m.relation ?? {}).join(",") || "none";
+          let detail = `classifier=${verdict.status} (${verdict.detail}); update-to types: ${types(m["update-to"])}; updated-by types: ${types(m["updated-by"])}; relation keys: ${relationKeys}`;
+          if (verdict.status !== "retracted") {
+            detail += `; raw updated-by: ${JSON.stringify(m["updated-by"] ?? null).slice(0, 400)}`;
+            annotate("error", detail);
+            process.exit(1);
+          }
+          annotate("notice", detail);
           JS
+
+      - name: edge-tts voice check (one sentence per host voice)
+        id: edge
+        if: inputs.check_edge_tts
+        continue-on-error: true
+        run: |
+          python -m pip install --quiet "edge-tts==7.4.2"
+          mkdir -p "$RUNNER_TEMP/out"
+          python - <<'PY'
+          import asyncio, os, shutil, sys
+
+          import edge_tts
+
+          OUT = os.path.join(os.environ["RUNNER_TEMP"], "out")
+          VOICES = {"host1": "en-US-AvaNeural", "host2": "en-US-AndrewNeural"}
+          TEXT = "This is a one sentence voice check for the daily healthcare AI briefing."
+          KBPS = 48  # edge-tts documents 48 kbps constant-bitrate MP3 output, so size gives duration
+
+
+          async def synth(voice, path):
+              await asyncio.wait_for(edge_tts.Communicate(TEXT, voice).save(path), timeout=60)
+
+
+          rows, failures = [], []
+          for host, voice in VOICES.items():
+              path = os.path.join(OUT, f"edge-{host}.mp3")
+              try:
+                  asyncio.run(synth(voice, path))
+                  size = os.path.getsize(path)
+                  seconds = size * 8 / (KBPS * 1000)
+                  ok = size > 2000 and 1.0 <= seconds <= 20.0
+                  rows.append((host, voice, size, seconds, ok))
+                  if not ok:
+                      failures.append(f"{voice}: implausible output ({size} bytes, about {seconds:.1f}s)")
+              except Exception as e:
+                  rows.append((host, voice, 0, 0.0, False))
+                  failures.append(f"{voice}: {type(e).__name__}: {e}".replace("\n", " ")[:300])
+
+          has_ffmpeg, has_ffprobe = shutil.which("ffmpeg") is not None, shutil.which("ffprobe") is not None
+
+          lines = ["## edge-tts voice check", "", "| host | voice | MP3 bytes | approx. seconds | ok |", "|---|---|---|---|---|"]
+          lines += [f"| {h} | `{v}` | {b} | {sec:.1f} | {'yes' if ok else 'NO'} |" for h, v, b, sec, ok in rows]
+          lines += ["", f"Runner tools: ffmpeg {'found' if has_ffmpeg else 'NOT found'}, ffprobe {'found' if has_ffprobe else 'NOT found'}."]
+          lines += [""] + [f"- FAILED: {f}" for f in failures]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+
+          # Annotations are readable through the check-runs API; the summary page is not.
+          print(f"::notice title=runner tools::ffmpeg={has_ffmpeg} ffprobe={has_ffprobe}")
+          if failures:
+              print("::error title=edge-tts voice check::" + " | ".join(failures))
+              sys.exit(1)
+          detail = ", ".join(f"{h} {v} {b} bytes (~{sec:.1f}s)" for h, v, b, sec, _ in rows)
+          print(f"::notice title=edge-tts voice check::OK: {detail}")
+          PY
+
+      - name: edge-tts burst test (a daily episode's worth of segments, no pacing)
+        id: edgeburst
+        if: inputs.check_edge_burst
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          python -m pip install --quiet "edge-tts==7.4.2"
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/burst"
+          python - <<'PY'
+          import asyncio, json, os, statistics, sys, time
+
+          import edge_tts
+
+          OUT = os.path.join(os.environ["RUNNER_TEMP"], "out")
+          BURST = os.path.join(os.environ["RUNNER_TEMP"], "burst")
+          os.makedirs(OUT, exist_ok=True)
+          os.makedirs(BURST, exist_ok=True)
+          N = int(os.environ["BURST_SEGMENTS"])
+          VOICES = ["en-US-AvaNeural", "en-US-AndrewNeural"]  # alternate, like the two hosts
+          KBPS = 48  # edge-tts documents 48 kbps constant-bitrate MP3 output, so size gives duration
+          TIMEOUT = 120  # the first live burst saw calls up to 45 s
+          RETRY_PAUSE = 3  # the first live burst lost 1 of 12 to a transient ConnectionClosedBeforeAudio
+
+          # Synthetic and fact-free on purpose: this tests the voice service, not the content.
+          BASE = (
+              "In this synthetic segment, a regional health system describes how its clinical informatics team "
+              "evaluated a decision support tool inside the electronic health record. The pilot ran for twelve weeks "
+              "across three outpatient clinics, and the team compared alert volume, clinician response time, and "
+              "documentation burden before and after launch. Reviewers noted that some alerts were overridden because "
+              "they appeared late in the visit, while others were accepted when they were tied to a specific order. "
+              "The group also reported that interoperability work, including data mapping and testing against the FHIR "
+              "standard, took longer than the model itself. Leaders said that the findings are preliminary, that "
+              "results may not generalize to other settings, and that a larger prospective study would be needed "
+              "before wider rollout. Patient safety staff will continue to review incident reports each month, and "
+              "the clinical committee will decide in the spring whether to expand the pilot or retire it."
+          )
+
+
+          def annotate(level, message):
+              print(f"::{level} title=edge-tts burst::" + str(message).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+
+
+          async def synth_once(text, voice, path):
+              await asyncio.wait_for(edge_tts.Communicate(text, voice).save(path), timeout=TIMEOUT)
+              size = os.path.getsize(path)
+              if size <= 2000:
+                  raise RuntimeError(f"implausibly small output ({size} bytes)")
+              return size
+
+
+          async def main():
+              rows = []
+              for i in range(1, N + 1):
+                  voice = VOICES[(i - 1) % 2]
+                  text = f"Segment {i} of {N}. {BASE}"
+                  path = os.path.join(BURST, f"seg-{i:02d}.mp3")
+                  started = time.monotonic()
+                  row = {"i": i, "voice": voice, "words": len(text.split()), "bytes": 0, "est_seconds": 0.0,
+                         "ok": False, "attempts": 0, "recovered": False, "error": None}
+                  for attempt in (1, 2):
+                      row["attempts"] = attempt
+                      try:
+                          row["bytes"] = await synth_once(text, voice, path)
+                          row["est_seconds"] = row["bytes"] * 8 / (KBPS * 1000)
+                          row["ok"], row["recovered"], row["error"] = True, attempt == 2, None
+                          break
+                      except Exception as e:  # noqa: BLE001 - every failure is data here
+                          row["error"] = f"{type(e).__name__}: {e}".replace("\n", " ")[:200]
+                          if os.path.exists(path):
+                              os.remove(path)  # never leave a partial or empty file for the decode step to trip on
+                          if attempt == 1:
+                              await asyncio.sleep(RETRY_PAUSE)
+                  row["wall_seconds"] = time.monotonic() - started
+                  rows.append(row)
+              return rows
+
+
+          started = time.monotonic()
+          rows = asyncio.run(main())
+          wall = time.monotonic() - started
+          good = [r for r in rows if r["ok"]]
+          bad = [r for r in rows if not r["ok"]]
+          retried = [r for r in rows if r["attempts"] > 1]
+          recovered = [r for r in rows if r["recovered"]]
+          est_total = sum(r["est_seconds"] for r in good)
+          words = sum(r["words"] for r in good)
+          pace = words / (est_total / 60) if est_total else 0.0
+          walls = [r["wall_seconds"] for r in rows]
+          result = {"segments": N, "ok": len(good), "failed": len(bad), "retried": len(retried), "recovered": len(recovered),
+                    "wall_seconds": wall, "audio_seconds_est": est_total, "words": words, "pace_wpm_est": pace, "rows": rows}
+          json.dump(result, open(os.path.join(OUT, "edge-burst.json"), "w"), indent=2)
+
+          lines = ["## edge-tts burst test", "",
+                   f"{len(good)} of {N} segments synthesized ({len(retried)} needed a retry, {len(recovered)} recovered), about {est_total / 60:.1f} minutes of audio "
+                   f"({words} words, about {pace:.0f} words per minute by file size), in {wall:.0f} s of wall time "
+                   f"(per segment incl. retries: mean {statistics.mean(walls):.1f} s, max {max(walls):.1f} s).", "",
+                   "| segment | voice | bytes | approx. audio s | wall s | attempts | ok |", "|---|---|---|---|---|---|---|"]
+          lines += [f"| {r['i']} | `{r['voice']}` | {r['bytes']} | {r['est_seconds']:.1f} | {r['wall_seconds']:.1f} | {r['attempts']} | {'yes' if r['ok'] else 'NO'} |" for r in rows]
+          lines += [""] + [f"- segment {r['i']}: {r['error']}" for r in bad]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+
+          detail = (f"{len(good)}/{N} ok ({len(retried)} retried once, {len(recovered)} recovered); about {est_total / 60:.1f} min of audio, "
+                    f"{words} words, ~{pace:.0f} wpm by file size; wall {wall:.0f}s, per segment mean {statistics.mean(walls):.1f}s max {max(walls):.1f}s")
+          if bad:
+              # failures that start partway and then continue are the signature of throttling
+              annotate("error", f"{len(bad)}/{N} FAILED after a retry at segments {[r['i'] for r in bad]}; first error: {bad[0]['error']}; {detail}")
+              sys.exit(1)
+          annotate("notice", detail)
+          PY
+
+      - name: ffmpeg install and real-MP3 decode check
+        id: ffmpegcheck
+        if: inputs.check_edge_burst
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          start=$(date +%s)
+          if ! (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg); then
+            echo "::error title=ffmpeg check::apt-get could not install ffmpeg on this runner"
+            exit 1
+          fi
+          echo "FFMPEG_INSTALL_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
+          FFMPEG_INSTALL_SECONDS=$(( $(date +%s) - start )) python3 - <<'PY'
+          import glob, json, os, subprocess, sys
+
+          OUT = os.path.join(os.environ["RUNNER_TEMP"], "out")
+          BURST = os.path.join(os.environ["RUNNER_TEMP"], "burst")
+          RATE, SAMPLE_BYTES = 24000, 2  # what audio_synth.py's assembler expects: 24 kHz mono 16-bit PCM
+          GAP_SECONDS = 0.4  # audio_synth.DEFAULT_INTER_SEGMENT_SILENCE_MS
+          MIN_BYTES = 2000
+
+
+          def annotate(level, message):
+              print(f"::{level} title=ffmpeg check::" + str(message).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+
+
+          def run(cmd, data=None):
+              return subprocess.run(cmd, input=data, capture_output=True, check=True).stdout
+
+
+          def pick_files():
+              """Decode only segments the burst step marked ok; fall back to size when its JSON is missing."""
+              burst_json = os.path.join(OUT, "edge-burst.json")
+              if os.path.exists(burst_json):
+                  rows = json.load(open(burst_json)).get("rows", [])
+                  wanted = [os.path.join(BURST, f"seg-{r['i']:02d}.mp3") for r in rows if r.get("ok")]
+                  skipped = [r["i"] for r in rows if not r.get("ok")]
+                  return [f for f in wanted if os.path.exists(f)], skipped
+              files = sorted(glob.glob(os.path.join(BURST, "seg-*.mp3")))
+              return [f for f in files if os.path.getsize(f) > MIN_BYTES], []
+
+
+          def check():
+              files, skipped = pick_files()
+              if not files:
+                  annotate("error", "no usable burst MP3s to decode (did the burst step run and succeed?)")
+                  sys.exit(1)
+
+              version = run(["ffmpeg", "-version"]).decode().splitlines()[0]
+              install_seconds = os.environ.get("FFMPEG_INSTALL_SECONDS", "?")
+              rows, pcm_all = [], b""
+              for f in files:
+                  probe = json.loads(run(["ffprobe", "-v", "error", "-print_format", "json",
+                                          "-show_entries", "stream=sample_rate,channels,codec_name:format=duration", "-i", f]))
+                  stream = probe["streams"][0]
+                  pcm = run(["ffmpeg", "-loglevel", "error", "-i", f, "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-"])
+                  rows.append({"file": os.path.basename(f), "codec": stream["codec_name"], "sample_rate": int(stream["sample_rate"]),
+                               "channels": int(stream["channels"]), "probe_seconds": float(probe["format"]["duration"]),
+                               "decoded_seconds": len(pcm) / (RATE * SAMPLE_BYTES)})
+                  pcm_all += pcm + b"\0" * int(RATE * SAMPLE_BYTES * GAP_SECONDS)
+
+              episode = run(["ffmpeg", "-loglevel", "error", "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-i", "-",
+                             "-codec:a", "libmp3lame", "-b:a", "48k", "-f", "mp3", "-"], data=pcm_all)
+              episode_path = os.path.join(BURST, "episode.mp3")
+              open(episode_path, "wb").write(episode)
+              episode_probe = float(json.loads(run(["ffprobe", "-v", "error", "-print_format", "json", "-show_entries", "format=duration", "-i", episode_path]))["format"]["duration"])
+
+              decoded = sum(r["decoded_seconds"] for r in rows)
+              expected = decoded + GAP_SECONDS * len(rows)
+              rates = sorted({(r["sample_rate"], r["channels"]) for r in rows})
+              words = 0
+              burst_json = os.path.join(OUT, "edge-burst.json")
+              if os.path.exists(burst_json):
+                  ok_rows = [r for r in json.load(open(burst_json)).get("rows", []) if r.get("ok")]
+                  words = sum(r["words"] for r in ok_rows)
+              pace = words / (decoded / 60) if decoded and words else 0.0
+
+              summary = ["## ffmpeg and real-MP3 decode check", "", f"- `{version}`, install took {install_seconds} s",
+                         f"- Source MP3 format(s) (sample rate, channels): {rates}; codec {rows[0]['codec']}",
+                         f"- Decoded {len(rows)} MP3s to {RATE} Hz mono PCM: {decoded:.1f} s total (ffprobe said {sum(r['probe_seconds'] for r in rows):.1f} s)"
+                         + (f"; skipped failed segments {skipped}" if skipped else ""),
+                         f"- Assembled with {GAP_SECONDS} s gaps and re-encoded: {len(episode)} bytes, ffprobe {episode_probe:.1f} s (expected about {expected:.1f} s)"]
+              if pace:
+                  summary.append(f"- Real speaking pace from decoded audio: about {pace:.0f} words per minute")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(summary) + "\n")
+
+              detail = (f"{version.split(' Copyright')[0]}; install {install_seconds}s; decoded {len(rows)} MP3s"
+                        + (f" (skipped failed segments {skipped})" if skipped else "")
+                        + f", source format {rates}, {decoded:.1f}s audio; assembled MP3 {len(episode)} bytes, {episode_probe:.1f}s vs expected {expected:.1f}s"
+                        + (f"; real pace ~{pace:.0f} wpm" if pace else ""))
+              problems = []
+              if abs(episode_probe - expected) > max(1.0, 0.03 * expected):
+                  problems.append(f"assembled duration {episode_probe:.1f}s differs from expected {expected:.1f}s by more than 3%")
+              if rates != [(RATE, 1)]:
+                  # not fatal (the decode resamples), but the assembler's 24 kHz mono assumption should be known to be true
+                  annotate("warning", f"source MP3 format is {rates}, not {(RATE, 1)}; decoding resamples it")
+              if problems:
+                  annotate("error", "; ".join(problems) + "; " + detail)
+                  sys.exit(1)
+              annotate("notice", detail)
+
+
+          try:
+              check()
+          except SystemExit:
+              raise
+          except subprocess.CalledProcessError as e:
+              stderr = (e.stderr or b"").decode(errors="replace").strip().replace("\n", " | ")[-400:]
+              annotate("error", f"{os.path.basename(str(e.cmd[0]))} exited {e.returncode}; stderr: {stderr or '(none)'}")
+              sys.exit(1)
+          except Exception as e:  # noqa: BLE001 - the whole point is that no failure here is silent
+              annotate("error", f"{type(e).__name__}: {e}")
+              sys.exit(1)
+          PY
+
+      - name: Episode end to end with the free voices (--voice-backend edge --no-narration)
+        id: edgeepisode
+        if: inputs.edge_episode && steps.key.outputs.has_key == 'true'
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REGULATIONS_GOV_API_KEY: ${{ secrets.REGULATIONS_GOV_API_KEY }}
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          python -m pip install --quiet "edge-tts==7.4.2"
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+          python skills/broadcast/scripts/orchestrate.py --data-dir "$DATA_DIR/episode" --voice-backend edge --no-narration \
+            --max-results-per-source "$MAX_RESULTS" 2>&1 | tee "$RUNNER_TEMP/out/episode.log"
 
       - name: Summarize
         if: always()
         env:
           HAS_KEY: ${{ steps.key.outputs.has_key }}
           TEXTONLY_OUTCOME: ${{ steps.textonly.outcome }}
+          EPISODE_OUTCOME: ${{ steps.edgeepisode.outcome }}
         run: |
           python3 - <<'PY'
-          import glob, json, os
+          import glob, json, os, shutil, subprocess
+
+
+          # Annotations are readable through the check-runs API; the summary page is not.
+          def annotate(level, title, message):
+              escaped = str(message).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::{level} title={title}::{escaped}")
+
 
           out = []
           dry_path = os.path.join(os.environ["RUNNER_TEMP"], "out", "dry-run.json")
           if os.path.exists(dry_path):
               dry = json.load(open(dry_path))
+              failed = dry["ingest_failed"]
               out += ["## Dry run (live ingest)", "",
                       f"- Items ingested: **{dry['items_ingested']}**",
                       f"- Embedding calls a real run would make: **{dry['embed_calls_estimate']}**",
-                      f"- Sources that failed: **{len(dry['ingest_failed'])}**"]
-              out += [f"  - `{f['source_key']}`: {f['error']}" for f in dry["ingest_failed"]]
+                      f"- Sources that failed: **{len(failed)}**"]
+              out += [f"  - `{f['source_key']}`: {f['error']}" for f in failed]
               out.append("")
+              annotate("notice", "Dry run", f"items_ingested={dry['items_ingested']} embed_calls_estimate={dry['embed_calls_estimate']} sources_failed={len(failed)}")
+              if failed:
+                  annotate("warning", "Dry run failed sources", "; ".join(f"{f['source_key']}: {f['error'][:90]}" for f in failed))
+          else:
+              annotate("error", "Dry run", "no dry-run.json was produced")
 
           if os.environ["HAS_KEY"] != "true":
               out += ["## Text-only run", "", "Skipped: the repository secret `GEMINI_API_KEY` is not set. "
                       "Add it under Settings, Secrets and variables, Actions, then run this workflow again.", ""]
+              annotate("warning", "Text-only run", "skipped: the GEMINI_API_KEY repository secret is not set")
           else:
-              out += ["## Text-only run", "", f"Step outcome: **{os.environ['TEXTONLY_OUTCOME']}**", ""]
-              for path in sorted(glob.glob(os.path.join(os.environ["DATA_DIR"], "run", "episodes", "*", "report.json"))):
+              outcome = os.environ["TEXTONLY_OUTCOME"]
+              out += ["## Text-only run", "", f"Step outcome: **{outcome}**", ""]
+              reports = sorted(glob.glob(os.path.join(os.environ["DATA_DIR"], "run", "episodes", "*", "report.json")))
+              for path in reports:
                   r = json.load(open(path))
                   c = r["call_counts"]
                   out += [f"- QA passed: **{r['qa_passed']}**; archive entries: **{r['archive_entry_count']}**",
@@ -168,6 +552,95 @@ jobs:
                           "- Counts are logical calls, not HTTP attempts: retries are not included, so quota used is at least this.", ""]
                   if r["embed_failed"]:
                       out += ["Embedding failures (first 3):"] + [f"  - {f['error']}" for f in r["embed_failed"][:3]] + [""]
+                  annotate("notice", "Text-only run",
+                           f"step_outcome={outcome} qa_passed={r['qa_passed']} archive_entries={r['archive_entry_count']} "
+                           f"calls embed={c['embed']} narrate={c['narrate']} synth={c['synth']} cache_hits={c['synth_cache_hits']} "
+                           f"ingest_failures={len(r['ingest_failed'])} embed_failures={len(r['embed_failed'])} "
+                           f"pinned={r['pinned_count']} skipped_no_summary={r['pinned_skipped_no_summary_count']}")
+                  cmp = r.get("dedup_comparison")
+                  if cmp:
+                      rows = "; ".join(f"lexical>={row['threshold']}: {row['duplicates']} dup ({row['both']} agree, {row['embedding_only']} embedding-only, {row['lexical_only']} lexical-only)" for row in cmp["lexical"])
+                      annotate("notice", "Dedup comparison",
+                               f"{cmp['pairs']} story pairs; embedding>={cmp['embedding_threshold']}: {cmp['embedding_duplicates']} duplicates; {rows}")
+                      tops = " || ".join(f"lex {p['lexical']} emb {p['embedding']}: [{p['a_text']}] vs [{p['b_text']}]" for p in cmp["top_pairs"][:5])
+                      annotate("notice", "Dedup top pairs", tops)
+                      out += ["### Duplicate detection: lexical vs embedding", "", f"{cmp['pairs']} pairs; embedding duplicates: {cmp['embedding_duplicates']}", ""]
+                      out += [f"- lexical >= {row['threshold']}: {row['duplicates']} duplicates, {row['both']} agree, {row['embedding_only']} embedding-only, {row['lexical_only']} lexical-only" for row in cmp["lexical"]]
+                      out += [""] + [f"- lexical {p['lexical']}, embedding {p['embedding']}: {p['a_text']} / {p['b_text']}" for p in cmp["top_pairs"]] + [""]
+                  if not r["qa_passed"]:
+                      bad = [f"{ch['check']}: {ch['detail']}" for ch in r["qa_checks"] if not ch["passed"]]
+                      annotate("error", "Text-only QA failed", "; ".join(bad) or "qa_passed is false but no failed check was listed")
+                  if r["embed_failed"]:
+                      annotate("warning", "Embedding failures", "; ".join(f["error"][:150] for f in r["embed_failed"][:3]))
+              if outcome == "failure":
+                  log_path = os.path.join(os.environ["RUNNER_TEMP"], "out", "text-only.log")
+                  tail = ""
+                  if os.path.exists(log_path):
+                      tail = " | ".join(open(log_path, errors="replace").read().strip().splitlines()[-12:])[-1500:]
+                  annotate("error", "Text-only run failed", f"step exited non-zero; reports found={len(reports)}; log tail: {tail}")
+              elif not reports:
+                  annotate("error", "Text-only run", f"step_outcome={outcome} but no report.json was produced")
+
+          WPM = 160  # measured live on 2026-12-17 from decoded edge-tts audio
+
+
+          def words(text):
+              return len(str(text).split())
+
+
+          # 7. How long would a day's episode be, read as written?
+          for archive_path in sorted(glob.glob(os.path.join(os.environ["DATA_DIR"], "run", "archive", "*.json"))):
+              entries = json.load(open(archive_path))
+              counts = sorted(words(e["headline"]) + words(e["summary"]) for e in entries)
+              script_path = os.path.join(os.environ["DATA_DIR"], "run", "episodes", os.path.basename(archive_path)[:-5], "script.json")
+              script_words = 0
+              if os.path.exists(script_path):
+                  script_words = sum(words(seg["text"]) for seg in json.load(open(script_path))["segments"])
+              if counts:
+                  median = counts[len(counts) // 2]
+                  out += ["## Episode length from real stories", "",
+                          f"- {len(counts)} stories: headline + summary words min {counts[0]}, median {median}, max {counts[-1]}, total {sum(counts)}",
+                          f"- Whole script as written (intro, disclosure, stories, outro): {script_words} words, about {script_words / WPM:.1f} minutes at {WPM} words per minute", ""]
+                  annotate("notice", "Episode length",
+                           f"{len(counts)} stories; words per story min {counts[0]} median {median} max {counts[-1]}; "
+                           f"script {script_words} words, about {script_words / WPM:.1f} min at {WPM} wpm")
+
+          # 8. A real episode with the free voices
+          episode_outcome = os.environ.get("EPISODE_OUTCOME", "")
+          if episode_outcome:
+              reports = sorted(glob.glob(os.path.join(os.environ["DATA_DIR"], "episode", "episodes", "*", "report.json")))
+              for path in reports:
+                  r = json.load(open(path))
+                  mp3 = os.path.join(os.path.dirname(path), "episode.mp3")
+                  duration = None
+                  if os.path.exists(mp3) and shutil.which("ffprobe"):
+                      probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", mp3],
+                                             capture_output=True, text=True)
+                      duration = float(probe.stdout.strip()) if probe.returncode == 0 and probe.stdout.strip() else None
+                  script_words = 0
+                  script_path = os.path.join(os.path.dirname(path), "script.json")
+                  if os.path.exists(script_path):
+                      script_words = sum(words(seg["text"]) for seg in json.load(open(script_path))["segments"])
+                  c = r["call_counts"]
+                  detail = (f"step_outcome={episode_outcome} produced={r['episode_produced']} backend={r.get('voice_backend')} "
+                            f"segments={r['segment_count']} synth_calls={c['synth']} synth_failed={len(r['synth_failed'])} "
+                            f"mp3_bytes={r.get('episode_mp3_bytes')} duration_s={duration if duration is None else round(duration, 1)} "
+                            f"words={script_words} embed={c['embed']} embed_failures={len(r['embed_failed'])} qa_passed={r['qa_passed']}")
+                  out += ["## Episode with the free voices", "", f"- {detail}",
+                          "- The MP3 is in this run's artifact under broadcast-data/episode/episodes/<date>/episode.mp3.", ""]
+                  if r["episode_produced"] and "episode_mp3_error" not in r:
+                      annotate("notice", "Edge episode", detail)
+                  else:
+                      problems = [f"{f.get('segment_type')}: {f['error'][:150]}" for f in r["synth_failed"][:3]]
+                      if "episode_mp3_error" in r:
+                          problems.append(r["episode_mp3_error"][:200])
+                      annotate("error", "Edge episode", detail + "; " + "; ".join(problems))
+              if episode_outcome == "failure" and not reports:
+                  log_path = os.path.join(os.environ["RUNNER_TEMP"], "out", "episode.log")
+                  tail = ""
+                  if os.path.exists(log_path):
+                      tail = " | ".join(open(log_path, errors="replace").read().strip().splitlines()[-12:])[-1500:]
+                  annotate("error", "Edge episode", f"step failed before writing a report; log tail: {tail}")
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write("\n".join(out) + "\n")
@@ -182,5 +655,8 @@ jobs:
             ${{ runner.temp }}/out/**
             ${{ runner.temp }}/broadcast-data/run/archive/**
             ${{ runner.temp }}/broadcast-data/run/episodes/**/report.json
+            ${{ runner.temp }}/broadcast-data/episode/episodes/**/episode.mp3
+            ${{ runner.temp }}/broadcast-data/episode/episodes/**/report.json
+            ${{ runner.temp }}/broadcast-data/episode/episodes/**/script.json
           retention-days: 14
           if-no-files-found: warn
