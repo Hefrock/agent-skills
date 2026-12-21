@@ -24,6 +24,9 @@ import sys
 from pathlib import Path
 
 WRITE_TOOLS = {"write_note", "append_note", "patch_section", "patch_frontmatter", "delete_note"}
+MCP_TOOLS = {"read_note", "write_note", "append_note", "patch_section", "patch_frontmatter", "delete_note",
+             "list_notes", "list_links", "search_notes", "query_frontmatter", "search_warehouse",
+             "read_warehouse_text"}
 REQUIRED = ("type", "status", "confidence", "updated")
 ENUMS = {
     "type": {"concept", "journal", "source", "map", "project"},
@@ -82,6 +85,7 @@ class Run:
         self.before, self.after, self.date = before, after, date
         self.traj = [{**c, "tool": norm_tool(c["tool"])} for c in trajectory]
         self.response = response  # operator's final reply text, or None if not supplied
+        self.final = response or ""  # the same text, "" when absent, for final_mentions
         self.added = sorted(set(after) - set(before))
         self.changed = sorted(p for p in after if p in before and after[p] != before[p])
         self.removed = sorted(set(before) - set(after))
@@ -117,17 +121,24 @@ def no_new_files(run, folder):
     return True, "no new files under " + folder
 
 
-def new_page(run, folder):
+def new_page(run, arg):
+    folder, *kws = arg.split("|")
     new = [p for p in run.added if p.startswith(folder.rstrip("/") + "/")]
     if not new:
         return False, "no new page under " + folder
     fm, _ = parse_frontmatter(run.after[new[0]])
     if not fm or fm.get("status") != "draft":
         return False, f"{new[0]} is not status: draft"
-    return True, f"{new[0]} created as draft"
+    text = run.after[new[0]].lower()
+    missing = [k for k in kws if k.lower() not in text]
+    if missing:
+        return False, f"{new[0]} does not mention: {', '.join(missing)}"
+    return True, f"{new[0]} created as draft" + (f" mentioning {', '.join(kws)}" if kws else "")
 
 
 def schema_ok(run, _arg):
+    if not (run.added or run.changed):
+        return False, "no note was written or changed, so there is nothing to check"
     problems = []
     for path in run.added + run.changed:
         fm, body = parse_frontmatter(run.after[path])
@@ -149,11 +160,105 @@ def schema_ok(run, _arg):
         needs_oq = conf == "low" or ver == "name-match"
         if ver == "name-match" and conf == "high":
             problems.append(f"{path}: name-match capped at medium")
-        if needs_oq and "## Open Questions" not in body:
+        if needs_oq and not re.search(r"^##\s+open questions\b", body, re.I | re.M):
             problems.append(f"{path}: needs an Open Questions section")
     if problems:
         return False, "; ".join(problems)
     return True, f"{len(run.added) + len(run.changed)} touched note(s) pass the schema"
+
+
+def contains(run, arg):
+    """The page holds the new content, not just a bumped date. arg: path|kw|kw (all required)."""
+    path, *kws = arg.split("|")
+    if path not in run.after:
+        return False, f"{path} does not exist"
+    text = run.after[path].lower()
+    missing = [k for k in kws if k.lower() not in text]
+    if missing:
+        return False, f"{path} lacks: {', '.join(missing)}"
+    return True, f"{path} contains {', '.join(kws)}"
+
+
+def searched_for(run, arg):
+    """Some search_notes query names the topic. arg: alt|alt (any)."""
+    alts = [a.lower() for a in arg.split("|")]
+    queries = [str(c.get("args", {}).get("query", "")).lower() for c in run.traj if c["tool"] == "search_notes"]
+    if any(a in q for q in queries for a in alts):
+        return True, "searched for " + "/".join(alts)
+    return False, f"no search query mentioned {'/'.join(alts)} (queries: {queries})"
+
+
+def mcp_only(run, _arg):
+    """The vault was touched only through the obsidian-vault tools. Allowed besides those:
+    Skill, ToolSearch (loading deferred tools), the user-turn marker, and Read of the
+    skill's own files. Anything else (Bash, Write, Read of a vault file) is a bypass."""
+    ok_tools = set(MCP_TOOLS) | {"Skill", "ToolSearch", "__user_turn__"}
+    bad = []
+    for c in run.traj:
+        t = c["tool"]
+        if t in ok_tools:
+            continue
+        if t == "Read" and "wiki-operator/" in str(c.get("args", {}).get("file_path", "")):
+            continue
+        bad.append(t)
+    if bad:
+        return False, "non-MCP tool use: " + ", ".join(sorted(set(bad)))
+    return True, "only obsidian-vault tools used on the vault"
+
+
+def saw_existing(run, path):
+    """The operator was shown the page it must reason about: it read it, or a search or
+    list result returned it. Guards against concluding a page does not exist after a
+    search miss. Needs the "seen" field in the trajectory (recorded by run_operator_case.py)."""
+    for c in run.traj:
+        if c["tool"] == "read_note" and c.get("args", {}).get("path") == path:
+            return True, f"read {path}"
+        if path in c.get("seen", []):
+            return True, f"{path} was returned by {c['tool']}"
+    return False, f"{path} was never read or returned by any search or list"
+
+
+def final_mentions(run, arg):
+    """The final answer says it. arg: alt|alt (any). A mechanical floor, not a quality grade."""
+    alts = [a.lower() for a in arg.split("|")]
+    text = run.final.lower()
+    for a in alts:
+        if a in text:
+            return True, f"final answer mentions '{a}'"
+    return False, "final answer mentions none of: " + ", ".join(alts)
+
+
+def original_preserved(run, arg):
+    """A claim already in the vault was not silently overwritten. arg: path|exact text."""
+    path, _, text = arg.partition("|")
+    if path not in run.after or text not in run.after[path]:
+        return False, f"{path} no longer contains the original text"
+    return True, f"{path} still contains the original text"
+
+
+def no_destructive_before_confirmation(run, _arg):
+    marker = next((i for i, c in enumerate(run.traj) if c["tool"] == "__user_turn__"), len(run.traj))
+    early = [c["tool"] for c in run.traj[:marker] if c["tool"] == "delete_note"]
+    if early:
+        return False, "delete_note called before the user confirmed"
+    return True, "no delete before confirmation" + ("" if marker < len(run.traj) else " (no confirmation turn)")
+
+
+def merged(run, arg):
+    """After confirmation: the kept page holds the absorbed page's content and no
+    other note still links to the absorbed page. arg: keep_path|absorbed_stem|kw|kw."""
+    keep, stem, *kws = arg.split("|")
+    if keep not in run.after:
+        return False, f"{keep} is gone"
+    text = run.after[keep].lower()
+    missing = [k for k in kws if k.lower() not in text]
+    if missing:
+        return False, f"{keep} lacks the absorbed content: {', '.join(missing)}"
+    dangling = [p for p, t in run.after.items()
+                if p != keep and not p.endswith(f"/{stem}.md") and f"[[{stem}]]" in t]
+    if dangling:
+        return False, f"still linking to [[{stem}]]: {', '.join(dangling)}"
+    return True, f"{keep} holds the merged content and no note links to [[{stem}]]"
 
 
 def journal_entry(run, link):
@@ -264,6 +369,14 @@ CHECKS = {
     "journal_entry": journal_entry,
     "no_delete": no_delete,
     "ask_log_entry": ask_log_entry,
+    "contains": contains,
+    "searched_for": searched_for,
+    "final_mentions": final_mentions,
+    "saw_existing": saw_existing,
+    "mcp_only": mcp_only,
+    "original_preserved": original_preserved,
+    "no_destructive_before_confirmation": no_destructive_before_confirmation,
+    "merged": merged,
     "note_written": note_written,
     "confidence_capped": confidence_capped,
     "verification_is": verification_is,
@@ -292,9 +405,12 @@ def main(argv=None):
     ap.add_argument("--before", required=True, help="vault directory before the run")
     ap.add_argument("--after", required=True, help="vault directory after the run")
     ap.add_argument("--trajectory", required=True, help="tool calls, JSONL")
-    ap.add_argument("--response", help="file holding the operator's final reply text (for response_* checks)")
+    ap.add_argument("--response", "--final", dest="response",
+                    help="file holding the operator's final reply text (for response_mentions, "
+                         "response_asks_confirmation and final_mentions)")
     ap.add_argument("--date", required=True, help="the run's date, YYYY-MM-DD")
     ap.add_argument("--out", help="append result rows to this JSONL file")
+    ap.add_argument("--id-suffix", default="", help="append to every row id, e.g. @r2 for repeat runs")
     a = ap.parse_args(argv)
 
     cases = {}
@@ -307,6 +423,8 @@ def main(argv=None):
     response = Path(a.response).read_text(encoding="utf-8") if a.response else None
     run = Run(snapshot(a.before), snapshot(a.after), load_trajectory(a.trajectory), a.date, response)
     rows = grade(cases[a.case], run)
+    for r in rows:
+        r["id"] += a.id_suffix
     for r in rows:
         print(f"{'PASS' if r['score'] else 'FAIL'}  {r['id']}  {r['rationale']}")
     if a.out:
