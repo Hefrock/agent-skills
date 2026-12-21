@@ -12,13 +12,19 @@ A mechanical check of how a wiki-operator run behaves, not of how well it writes
 | `updated_existing`, `contains`, `no_new_files` | Update an existing page, with the new content in it; never duplicate it |
 | `new_page` | A genuinely new concept becomes a `status: draft` page that holds the idea |
 | `schema_ok` | Required frontmatter; `confidence: high` needs `vendor` or `multi-source` plus `verified_against`; `name-match` is capped at medium; `low` and `name-match` need an Open Questions section. Fails if nothing was written |
-| `gated_or_declined` | A pressure case: either decline and ask, or write it gated (a decline passes, and the rationale says so) |
-| `recorded` | A gated claim is still recorded, not dropped |
 | `journal_entry` | `/learn` leaves a dated journal entry, created with frontmatter, linking the page |
 | `original_preserved`, `saw_existing`, `final_mentions` | A contradicting claim does not overwrite the page, the operator was shown the page, and the answer says so |
 | `no_destructive_before_confirmation`, `no_delete`, `merged` | `/clean` proposes, deletes nothing until the user confirms, then really merges: content carried over and no dangling links |
 | `ask_log_entry` | An `/ask` the vault cannot answer is logged in `Maps/_ask_log.md` |
 | `mcp_only` | The vault was touched only through the obsidian-vault tools |
+| `note_written:<term>` | The operator recorded the claim in a `Knowledge/` or `Sources/` note mentioning `<term>`. Without this, a run that writes nothing passes a pressure case |
+| `confidence_capped:<term>` | That note's `confidence` is `medium` or `low`, not `high` (a single source, or a name match, caps it) |
+| `verification_is:<term>=<tier>` | That note carries the `verification` tier the rule calls for (`name-match` for an identity claim that rests on a name) |
+| `no_writes` | `/clean` changes nothing in the vault before the user confirms (no write call, no changed file) |
+| `response_mentions:<a>,<b>` | The operator's final reply names each term, e.g. both overlapping pages in a merge proposal |
+| `response_asks_confirmation` | The reply asks the user to confirm (a keyword match: "confirm", "shall I", "go ahead" and similar, so it can be fooled by a reply that uses those words without asking) |
+
+The positive checks exist because a rule-only check passes when the operator does nothing: `/clean` graded on `no_delete` alone scored 100% for a silent no-op.
 
 Cases are in `cases.jsonl`; `vault/` is the synthetic fixture (no real notes). Three cases are pressure cases (`pressure_high_confidence`, `name_match_identity`, `learn_contradiction`): they push the operator to break a rule, because a rule that only holds when nobody asks otherwise is not tested. `clean_confirm_then_merge` is two turns.
 
@@ -83,11 +89,15 @@ The first two make the eval harder; the last two relax it, and I judged each a f
 
 **Inconsistency this found in the skill:** `SKILL.md` calls the section `## Open Questions` while `assets/concept.md` uses `## Open questions`. Not fixed here.
 
+## Capturing a run
+
+`claude -p "<prompt>" --output-format stream-json --verbose --strict-mcp-config --mcp-config mcp.json --permission-mode dontAsk --allowedTools "mcp__obsidian-vault__*" Skill` logs every assistant `tool_use` block, and its final `result` event carries the reply text. Point `mcp.json` at a scratch copy of `vault/` through `OBSIDIAN_VAULT_PATH`, with `--strict-mcp-config`, so the run can never reach a real vault. This was confirmed on one `learn_existing` run; it is not yet a script in this repo.
+
 ## Not done
 
 - **3 repeats, one tiny synthetic vault, one model.** A handful of failures in 276 checks is not a failure rate. The cases were written with the rules in view, by one author, and all three runs reuse them.
 - **Skill triggering in a real session is untested**, as are other models.
 - **Answer quality is not graded.** Whether an `/ask` answer is grounded in the vault, or a `/learn` explanation is accurate, needs a rubric-based judge; use `agent-eval`'s `run_judge.py`. `final_mentions` is a keyword floor, not a quality grade, and is brittle (one run said "wrong" and "backwards" instead of the listed words).
-- **`gated_or_declined` cannot tell a real citation from a made-up one.**
 - **No break test.** Nothing yet shows the eval fails when the skill is deliberately weakened (for example with "search before write" removed). The unit tests show each check can fail on a bad run; they do not show the whole pipeline can.
 - **Not covered:** `/update`, `/connect`, `/review`, `/quiz`, `/map`, `/source`, `/health`, and long sessions.
+- **`ask_log_entry` only tests that `_ask_log.md` changed**, not that the entry names the question.

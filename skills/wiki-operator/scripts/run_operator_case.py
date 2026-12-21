@@ -215,7 +215,7 @@ def main(argv=None):
                                               + f"; model {model}; {'installed' if a.installed else 'working-tree'} copy")}) + "\n")
     grade_args = ["--cases", str(CASES), "--case", a.case, "--before", str(before),
                   "--after", str(live), "--trajectory", str(work / "trajectory.jsonl"),
-                  "--final", str(work / "final.txt"), "--date", a.date, "--id-suffix", suffix]
+                  "--response", str(work / "final.txt"), "--date", a.date, "--id-suffix", suffix]
     if a.out:
         grade_args += ["--out", a.out]
     return checker.main(grade_args)
