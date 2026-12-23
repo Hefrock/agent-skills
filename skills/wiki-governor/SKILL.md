@@ -79,7 +79,7 @@ Compute six sub-metrics, then roll them into one transparent score. Five come fr
 
 **Warehouse integrity is conditional, not always-on.** "Warehouse-linked docs" are vault notes carrying a `doc_id` (from `wiki-warehouse`). If none exist, the warehouse isn't in use for this vault — drop the sub-metric entirely and renormalize the remaining five weights to sum to 1.0. Do not score it 0 (unfairly tanks the score for an unused feature) or 1 (falsely implies a clean bill of health). Corrupt/missing/dangling each count as a full penalty — the original or its pointer is actually broken. Drifted counts at half weight, since a drifted path is stale-but-fixable, not a break (see `wiki-warehouse`'s `references/warehouse-schema.md` for the corrupt/missing/dangling/drifted definitions).
 
-Record in `Maps/_context.md` under `## Health` with the date, so the trajectory is visible run over run.
+Record in `Maps/_context.md` under `## Health`, so the trajectory is visible run over run. Keep the heading as plain `## Health`: `patch_section` matches heading text exactly and cannot rename it, so a heading with a date or page count in it goes stale and can't be updated. Put the date, run number and page count in the first line of the body instead.
 
 ### Phase 4 — Knowledge-gap queue
 
@@ -98,7 +98,7 @@ If today's run log (`Journal/Runs/YYYY-MM-DD.md`) doesn't exist yet, create it f
 - Top knowledge gaps: [gap], [gap], [gap]
 ```
 
-Then update `Maps/_context.md`: set `last_governed`, write the `## Health` block, and list the top gaps under `## Open threads`.
+Then update `Maps/_context.md`: set `last_governed`, write the `## Health` block (patch the plain `## Health` heading; never put the date in it), and list the top gaps under `## Open threads`.
 
 ## Cadence & session start
 
