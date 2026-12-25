@@ -38,7 +38,7 @@ jobs:
 
   version-bump:
     name: Version bump (installed skill content needs a marketplace version bump)
-    if: github.event_name == pull_request
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
