@@ -36,6 +36,28 @@ jobs:
       - name: Build and test
         run: npm test
 
+  version-bump:
+    name: Version bump (installed skill content needs a marketplace version bump)
+    if: github.event_name == pull_request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Unit-test the version-bump check (stdlib unittest)
+        run: python .github/scripts/test_check_version_bump.py
+
+      - name: Fail if skills/ changed without a metadata.version bump
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python .github/scripts/check_version_bump.py "origin/$BASE_REF"
+
   python-skills:
     name: Python skills (all skill test suites)
     runs-on: ubuntu-latest
