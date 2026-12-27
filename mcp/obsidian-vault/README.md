@@ -85,6 +85,7 @@ Then verify inside Claude Code:
 - Only reads/writes `.md` files within `OBSIDIAN_VAULT_PATH` (plus the transient `.md.tmp` file each write is staged in)
 - Recommend enabling git on your vault for reversibility
 - Warehouse tools are read-only and apply the same symlink-aware containment check to every manifest entry's `text_path`; a bad entry is rejected and logged, not trusted, without blocking the rest of the corpus from indexing
+- `manifest.json` may be either the wrapped shape `knowledge-warehouse`'s `intake.py` writes (`{"schema": "warehouse-manifest/v1", "docs": {<sha256 hex>: entry}}`) or a flat `{<sha256 hex>: entry}` map. Before 0.4.3 only the flat shape was read, so a real warehouse indexed nothing and every `search_warehouse` call returned zero hits
 
 ## Vault structure expected by wiki-operator
 
