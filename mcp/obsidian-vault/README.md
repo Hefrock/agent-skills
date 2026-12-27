@@ -86,6 +86,7 @@ Then verify inside Claude Code:
 - Recommend enabling git on your vault for reversibility
 - Warehouse tools are read-only and apply the same symlink-aware containment check to every manifest entry's `text_path`; a bad entry is rejected and logged, not trusted, without blocking the rest of the corpus from indexing
 - `manifest.json` may be either the wrapped shape `knowledge-warehouse`'s `intake.py` writes (`{"schema": "warehouse-manifest/v1", "docs": {<sha256 hex>: entry}}`) or a flat `{<sha256 hex>: entry}` map. Before 0.4.3 only the flat shape was read, so a real warehouse indexed nothing and every `search_warehouse` call returned zero hits
+- If the manifest lists documents but none can be indexed (wrong shape, every `text_path` missing or rejected), `search_warehouse` and `read_warehouse_text` return an error naming the first few causes rather than an empty result. A manifest with no documents at all is not an error and answers with zero hits
 
 ## Vault structure expected by wiki-operator
 

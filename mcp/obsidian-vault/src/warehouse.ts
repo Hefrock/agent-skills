@@ -136,18 +136,22 @@ async function syncWarehouseIndex(): Promise<void> {
     if (!currentDocIds.has(docId)) textFileMtimes.delete(docId);
   }
 
+  const problems: string[] = [];
   for (const [docId, entry] of Object.entries(manifest)) {
     let resolvedTextPath: string;
     try {
       // Containment check ONLY -- raw_path is never opened, per spec.
       resolvedTextPath = await resolveContained(warehouseRoot, entry.text_path);
     } catch (err) {
-      console.error(`warehouse entry ${docId} rejected: ${err instanceof Error ? err.message : String(err)}`);
+      const why = err instanceof Error ? err.message : String(err);
+      console.error(`warehouse entry ${docId} rejected: ${why}`);
+      problems.push(`${docId.slice(0, 12)} rejected: ${why}`);
       continue; // a malformed/malicious entry must not stop the rest of the corpus from indexing
     }
     const textStat = await fs.stat(resolvedTextPath).catch(() => null);
     if (!textStat) {
       console.error(`warehouse entry ${docId}: text_path not found: ${entry.text_path}`);
+      problems.push(`${docId.slice(0, 12)} text_path not found: ${entry.text_path}`);
       continue;
     }
     if (textFileMtimes.get(docId) === textStat.mtimeMs) continue; // unchanged since last sync
@@ -171,6 +175,21 @@ async function syncWarehouseIndex(): Promise<void> {
       warehouseBm25.upsert(key, { title: tokenize(entry.title), body: tokenize(chunk.text) });
     });
     textFileMtimes.set(docId, textStat.mtimeMs);
+  }
+
+  // A manifest that lists documents but yields no searchable passage is a broken
+  // setup, not "no matches". Say so in the tool result instead of letting every
+  // search return zero hits while the only trace sits in stderr. A genuinely empty
+  // manifest (nothing ingested yet) is fine and answers normally.
+  const entryCount = Object.keys(manifest).length;
+  if (entryCount > 0 && passages.size === 0) {
+    const shown = problems.slice(0, 3).join("; ");
+    const more = problems.length > 3 ? ` (+${problems.length - 3} more)` : "";
+    throw new Error(
+      `warehouse manifest lists ${entryCount} document(s) but none could be indexed` +
+      (problems.length > 0 ? `: ${shown}${more}` : " (no text was extracted from any of them)") +
+      `. Check WAREHOUSE_PATH, the manifest's text_path values, and that the text files exist.`
+    );
   }
 }
 

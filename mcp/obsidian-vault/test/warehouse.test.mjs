@@ -334,6 +334,73 @@ check(
 wrappedServer.kill();
 await fs.rm(WRAPPED, { recursive: true, force: true });
 
+console.log("\n── A manifest that lists documents but indexes none must fail loudly ──");
+
+// Regression for the silent failure behind the manifest-shape bug: every entry was
+// rejected, the only trace was stderr, and search_warehouse answered "0 hits" as if
+// nothing matched. Entries that exist but cannot be indexed are an error; a genuinely
+// empty warehouse is not.
+async function withWarehouseServer(manifestObject, fn) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "warehouse-loud-"));
+  await fs.writeFile(`${dir}/manifest.json`, JSON.stringify(manifestObject), "utf-8");
+  const srv = spawn("node", [SERVER], {
+    env: { ...process.env, OBSIDIAN_VAULT_PATH: VAULT, WAREHOUSE_PATH: dir },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const waiting = new Map();
+  createInterface({ input: srv.stdout }).on("line", (line) => {
+    try {
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && waiting.has(msg.id)) { waiting.get(msg.id)(msg); waiting.delete(msg.id); }
+    } catch {}
+  });
+  srv.stderr.on("data", () => {});
+  const call = (id, method, params) =>
+    new Promise((resolve) => { waiting.set(id, resolve); srv.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"); });
+  await call(0, "initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1" } });
+  try {
+    return await fn((id, name, args) => call(id, "tools/call", { name, arguments: args }));
+  } finally {
+    srv.kill();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+const unindexable = {
+  schema: "warehouse-manifest/v1",
+  docs: {
+    [DOC1]: { title: "Text file is gone", raw_path: "raw/a.pdf", ext: ".pdf", bytes: 1, char_count: 1,
+              extraction_method: "plaintext", ingested: "2026-01-01", text_path: "text/missing-a.txt" },
+    [DOC2]: { title: "Text file is gone too", raw_path: "raw/b.pdf", ext: ".pdf", bytes: 1, char_count: 1,
+              extraction_method: "plaintext", ingested: "2026-01-01", text_path: "text/missing-b.txt" },
+  },
+};
+await withWarehouseServer(unindexable, async (call) => {
+  const s = await call(1, "search_warehouse", { query: "anything" });
+  const sText = s.result?.content?.[0]?.text ?? "";
+  check(
+    "unindexable manifest — search_warehouse returns an error naming the cause, not 0 hits",
+    /none could be indexed/i.test(sText) && /2 /.test(sText) && !/"hits"/.test(sText),
+    sText.slice(0, 200)
+  );
+  const rd = await call(2, "read_warehouse_text", { doc_id: `sha256:${DOC1}`, char_start: 0, char_end: 10 });
+  const rText = rd.result?.content?.[0]?.text ?? "";
+  check(
+    "unindexable manifest — read_warehouse_text reports the same cause",
+    /none could be indexed/i.test(rText),
+    rText.slice(0, 200)
+  );
+});
+await withWarehouseServer({ schema: "warehouse-manifest/v1", docs: {} }, async (call) => {
+  const s = await call(1, "search_warehouse", { query: "anything" });
+  const d2 = parse(s);
+  check(
+    "empty manifest — search_warehouse answers normally with 0 hits (an empty warehouse is not an error)",
+    d2.total === 0 && Array.isArray(d2.hits) && d2.hits.length === 0,
+    JSON.stringify(d2).slice(0, 200)
+  );
+});
+
 console.log("\n── Invalid WAREHOUSE_PATH: logs and disables tools, never exits ──");
 
 // A directory that exists but has no manifest.json — "set but invalid" per
