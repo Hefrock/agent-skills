@@ -16,7 +16,13 @@ updated: YYYY-MM-DD
 
 ## What I learned
 
-<!-- Observations, findings and context, in plain language: explain a term the first time you use it. Subsections are fine. Add one line on how much to trust it: what was checked and what was not. Dates and specifics live here, not in Knowledge/. -->
+<!-- Observations, findings and context, in plain language: explain a term the first time you use it. Subsections are fine. Add one line on how much to trust it: what was checked and what was not. Dates and specifics live here, not in Knowledge/.
+
+LESSONS: if you learned something about how you work (a mistake, a skipped check, a method that paid off), write it as one line starting with `Lesson:`. Then:
+- If you have logged the same lesson before, link the earlier entry, e.g. `Lesson: read the primary record first (again; see [[Journal/Daily/2026-10-12]])`.
+- Say what now prevents it: a CI check, a checklist line, a memory note, or "nothing yet".
+- A lesson logged twice with "nothing yet" is the one to fix first.
+Search `Lesson:` to see every lesson and how often each repeats. -->
 
 ## Decisions
 
