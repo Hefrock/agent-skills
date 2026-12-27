@@ -210,3 +210,5 @@ Audit structural integrity of the vault. Run before any major compile session.
 - Never silently merge or delete. Always confirm destructive changes before applying them.
 - Never blend a vault-grounded answer with general knowledge without saying so explicitly (see `/ask`).
 - If MCP tools are unavailable, stop and tell the user — do not simulate vault operations in the conversation.
+
+<!-- throwaway G1 test: unbumped skill change, do not merge -->
