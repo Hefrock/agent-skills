@@ -27,6 +27,24 @@ interface ManifestEntry {
 // carries beyond what's declared above -- nothing here errors on them.
 type Manifest = Record<string, ManifestEntry>;
 
+// knowledge-warehouse's intake.py and audit.py write the manifest as
+//   {"schema": "warehouse-manifest/v1", "docs": {<sha256 hex>: entry}}
+// Read as a flat map, "schema" and "docs" each look like a document with no
+// text_path, get rejected, and the index comes up empty (every search returns
+// zero hits). Accept both: the wrapped shape the tools actually write, and the
+// flat map the original fixtures and schema reference describe. A real doc_id is
+// 64 hex characters, so a top-level "docs" key can only be the wrapper.
+function unwrapManifest(parsed: unknown): Manifest {
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("manifest.json is not a JSON object");
+  }
+  const docs = (parsed as Record<string, unknown>).docs;
+  if (docs !== null && typeof docs === "object" && !Array.isArray(docs)) {
+    return docs as Manifest;
+  }
+  return parsed as Manifest;
+}
+
 let warehouseRoot: string | null = null;
 const WAREHOUSE_PATH = process.env.WAREHOUSE_PATH;
 if (WAREHOUSE_PATH) {
@@ -99,7 +117,7 @@ async function syncWarehouseIndex(): Promise<void> {
 
   if (stat.mtimeMs !== manifestMtimeMs) {
     try {
-      manifest = JSON.parse(await fs.readFile(manifestPath, "utf-8"));
+      manifest = unwrapManifest(JSON.parse(await fs.readFile(manifestPath, "utf-8")));
       manifestMtimeMs = stat.mtimeMs;
     } catch (err) {
       console.error(`failed to parse warehouse manifest.json: ${err instanceof Error ? err.message : String(err)}`);

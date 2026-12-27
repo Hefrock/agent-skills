@@ -283,6 +283,57 @@ check(
   `doc3 hit: [${doc3Hit?.char_start},${doc3Hit?.char_end}) ff at ${doc3FFIndex}, doc length ${Array.from(doc3Text).length}`
 );
 
+console.log("\n── Manifest shape written by intake.py: {schema, docs: {...}} ──");
+
+// knowledge-warehouse's intake.py and audit.py wrap the doc map as
+//   {"schema": "warehouse-manifest/v1", "docs": {<sha256 hex>: entry}}
+// The flat fixture above predates noticing that; without unwrapping, "docs" and
+// "schema" were each treated as a document, rejected for lacking a text_path,
+// and the index came up empty -- every search returned zero hits.
+const WRAPPED = await fs.mkdtemp(path.join(os.tmpdir(), "warehouse-wrapped-"));
+await fs.mkdir(`${WRAPPED}/text`, { recursive: true });
+await fs.writeFile(`${WRAPPED}/text/doc1.txt`, doc1Text, "utf-8");
+await fs.writeFile(
+  `${WRAPPED}/manifest.json`,
+  JSON.stringify({ schema: "warehouse-manifest/v1", docs: { [DOC1]: manifest[DOC1] } }, null, 2),
+  "utf-8"
+);
+const wrappedServer = spawn("node", [SERVER], {
+  env: { ...process.env, OBSIDIAN_VAULT_PATH: VAULT, WAREHOUSE_PATH: WRAPPED },
+  stdio: ["pipe", "pipe", "pipe"],
+});
+const wrappedPending = new Map();
+createInterface({ input: wrappedServer.stdout }).on("line", (line) => {
+  try {
+    const msg = JSON.parse(line);
+    if (msg.id !== undefined && wrappedPending.has(msg.id)) { wrappedPending.get(msg.id)(msg); wrappedPending.delete(msg.id); }
+  } catch {}
+});
+wrappedServer.stderr.on("data", () => {});
+function wrappedTool(id, name, args) {
+  return new Promise((resolve) => {
+    wrappedPending.set(id, resolve);
+    const method = name === "initialize" ? "initialize" : "tools/call";
+    const params = name === "initialize" ? args : { name, arguments: args };
+    wrappedServer.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+  });
+}
+await wrappedTool(0, "initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1" } });
+const wrappedSearch = parse(await wrappedTool(1, "search_warehouse", { query: "zorblaxterm" }));
+check(
+  "wrapped manifest — search finds the document keyed under manifest.docs",
+  wrappedSearch.total === 1 && wrappedSearch.hits?.[0]?.doc_id === `sha256:${DOC1}`,
+  `total=${wrappedSearch.total}, first hit=${wrappedSearch.hits?.[0]?.doc_id}`
+);
+const wrappedRead = parse(await wrappedTool(2, "read_warehouse_text", { doc_id: `sha256:${DOC1}`, char_start: 0, char_end: 20 }));
+check(
+  "wrapped manifest — read_warehouse_text resolves the doc_id",
+  wrappedRead.text === Array.from(doc1Text).slice(0, 20).join(""),
+  JSON.stringify(wrappedRead).slice(0, 120)
+);
+wrappedServer.kill();
+await fs.rm(WRAPPED, { recursive: true, force: true });
+
 console.log("\n── Invalid WAREHOUSE_PATH: logs and disables tools, never exits ──");
 
 // A directory that exists but has no manifest.json — "set but invalid" per
