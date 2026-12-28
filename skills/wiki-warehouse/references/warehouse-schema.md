@@ -12,8 +12,10 @@ Every warehoused document is identified by the sha256 of its **content**, writte
 - The same file ingested twice produces the same `doc_id` — that's how `intake.py` dedupes
   and how the vault avoids duplicate Source notes.
 
-The warehouse `manifest.json` is keyed by the bare hex (no `sha256:` prefix); the vault
-frontmatter stores the prefixed form. Strip/add the prefix when crossing between them.
+The warehouse `manifest.json` is a wrapper object, `{"schema": "warehouse-manifest/v1",
+"docs": {...}}`, and the entries live under `docs`, keyed by the bare hex (no `sha256:`
+prefix); the vault frontmatter stores the prefixed form. Strip/add the prefix when crossing
+between them. Read entries from `manifest["docs"]`, not from the top level.
 
 ## Source-note frontmatter (vault side)
 
@@ -52,18 +54,25 @@ verbatim when present; it's the only record of provenance a `doc_id`/path alone 
 
 ```json
 {
-  "<sha256 hex>": {
-    "title": "…",
-    "raw_path": "raw/2026/slug-shortid.pdf",
-    "text_path": "text/2026/slug-shortid.txt",
-    "ext": ".pdf",
-    "bytes": 12345,
-    "char_count": 5000,
-    "extraction_method": "text-layer:pymupdf",
-    "ingested": "2026-07-19"
+  "schema": "warehouse-manifest/v1",
+  "docs": {
+    "<sha256 hex>": {
+      "title": "…",
+      "raw_path": "raw/2026/slug-shortid.pdf",
+      "text_path": "text/2026/slug-shortid.txt",
+      "ext": ".pdf",
+      "bytes": 12345,
+      "char_count": 5000,
+      "extraction_method": "text-layer:pymupdf",
+      "ingested": "2026-07-19"
+    }
   }
 }
 ```
+
+A manifest that lists documents but has none under `docs` (for example, entries written at
+the top level) is an error, not an empty warehouse: the `obsidian-vault` MCP server's
+`search_warehouse` and `read_warehouse_text` report it instead of returning 0 hits.
 
 ## Pointer integrity (`/warehouse-audit`)
 
