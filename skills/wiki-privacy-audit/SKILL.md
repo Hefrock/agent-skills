@@ -70,6 +70,12 @@ write the audit-log entry back into the vault afterward.
    ```
    Same `--block-on`/severity-threshold convention as `scan_diff.py` itself.
 
+**If the script exits 2 or prints `INCOMPLETE`, don't report the vault as clean.** It
+means the check couldn't be done in full: no notes were found, or the notes and folders
+it lists under `unread` couldn't be opened. Say what wasn't checked and help fix that
+first. This applies with or without `--block-on`. If a finding also trips the gate, the
+exit code is 1 and the unread paths are still listed.
+
 ## Running unattended, on an actual schedule
 
 Steps 1–2 above (scan and gate) need no MCP or Claude session at all — `${CLAUDE_SKILL_DIR}/scripts/
@@ -79,7 +85,11 @@ scheduler invocation. It logs one compact JSON line per run (findings only — l
 and file:line locations, never the actual matched PII/secret text, so the log can't
 become a second copy of whatever triggered a finding) and best-effort fires a
 desktop notification (`notify-send` on Linux, `osascript` on macOS, falling back to
-stderr if neither is present) when a `high`-severity finding exists. Always exits 0
+stderr if neither is present) when a `high`-severity finding exists or the vault
+couldn't be fully checked, with different wording for each. Each log line has a
+`status` of `clean`, `found` or `unknown` (couldn't check); `blocked` is false only
+when the status is `clean`. `clean` means every note was read and nothing was
+`high` severity; lower-severity findings are still listed in `result`. Lines written before 0.28.39 have no `status`. Always exits 0
 regardless of findings — the log/notification carry the signal, not the scheduler's
 own success/failure bookkeeping.
 
