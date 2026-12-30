@@ -112,7 +112,8 @@ class Run(unittest.TestCase):
     def test_no_notes_scanned_for_empty_vault(self):
         with tempfile.TemporaryDirectory() as d:
             result = check_vault_privacy.run(d)
-            self.assertEqual(result, {"notes_scanned": 0, "findings": []})
+            self.assertEqual(result["notes_scanned"], 0)
+            self.assertEqual(result["findings"], [])
 
     def test_respects_privacy_linter_ignore_file(self):
         # scan_note() calls scan_diff.py --file directly, which doesn't
@@ -128,6 +129,73 @@ class Run(unittest.TestCase):
                 f.write("jane.doe@example.com\n")
             result = check_vault_privacy.run(d)
             self.assertEqual(len(result["findings"]), 1)
+
+
+class CouldNotCheck(unittest.TestCase):
+    """"Couldn't check" must never come out as "clean". A dangling symlink stands
+    in for an unreadable note because it fails to open even when tests run as root."""
+
+    def _vault(self, d, unreadable=True, finding=False):
+        with open(os.path.join(d, "ok.md"), "w") as f:
+            f.write("ssn on file: 123-45-6789\n" if finding else "nothing sensitive\n")
+        if unreadable:
+            os.symlink(os.path.join(d, "missing-target"), os.path.join(d, "locked.md"))
+
+    def test_unreadable_note_is_listed_and_not_counted_as_scanned(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._vault(d)
+            proc = run_script(d, "--json", "--block-on", "high")
+            data = json.loads(proc.stdout)
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(data["notes_scanned"], 1)
+            self.assertEqual(data.get("unread"), ["locked.md"])
+            self.assertIs(data.get("complete"), False)
+
+    def test_unreadable_note_text_output_does_not_say_no_findings_alone(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._vault(d)
+            proc = run_script(d)
+            self.assertEqual(proc.returncode, 2)  # even in advisory mode
+            self.assertIn("INCOMPLETE", proc.stderr)
+            self.assertIn("locked.md", proc.stderr)
+
+    def test_empty_vault_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as d:
+            proc = run_script(d, "--json", "--block-on", "high")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIs(json.loads(proc.stdout).get("complete"), False)
+
+    def test_finding_wins_over_incomplete_but_unread_is_still_listed(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._vault(d, finding=True)
+            proc = run_script(d, "--json", "--block-on", "high")
+            data = json.loads(proc.stdout)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(len(data["findings"]), 1)
+            self.assertEqual(data.get("unread"), ["locked.md"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read any folder")
+    def test_unreadable_folder_is_listed(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._vault(d, unreadable=False)
+            locked = os.path.join(d, "Private")
+            os.makedirs(locked)
+            os.chmod(locked, 0)
+            try:
+                proc = run_script(d, "--json", "--block-on", "high")
+            finally:
+                os.chmod(locked, 0o700)
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(json.loads(proc.stdout).get("unread"), ["Private/"])
+
+    def test_fully_read_vault_is_complete(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._vault(d, unreadable=False)
+            proc = run_script(d, "--json", "--block-on", "high")
+            data = json.loads(proc.stdout)
+            self.assertEqual(proc.returncode, 0)
+            self.assertIs(data.get("complete"), True)
+            self.assertEqual(data.get("unread"), [])
 
 
 class CheckGate(unittest.TestCase):

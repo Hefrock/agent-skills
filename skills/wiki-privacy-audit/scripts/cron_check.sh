@@ -11,8 +11,12 @@
 #
 # Usage: cron_check.sh /path/to/vault [/path/to/log/file] [retention-days]
 #
-# The log line is JSON-per-line (timestamp, blocked, and check_vault_privacy.py's
-# own --json output verbatim). check_vault_privacy.py's findings never contain the
+# The log line is JSON-per-line: timestamp, status, blocked, and
+# check_vault_privacy.py's own --json output verbatim (null if it produced none).
+# status is "clean" (everything read, nothing high-severity; lower-severity
+# findings are still listed in result), "found" (a high-severity finding) or "unknown" (couldn't
+# check: vault missing or empty, something unreadable, or the checker crashed).
+# blocked is false only when status is "clean". check_vault_privacy.py's findings never contain the
 # actual matched PII/secret text (only a label like "AWS access key: aws_access_key"
 # and a file:line location) -- confirmed in scan_diff.py's Finding construction --
 # so this log can't become a second copy of whatever triggered a finding.
@@ -32,22 +36,40 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK_SCRIPT="$SCRIPT_DIR/check_vault_privacy.py"
 PRUNE_SCRIPT="$SCRIPT_DIR/prune_log.py"
 
-if OUTPUT="$(python3 "$CHECK_SCRIPT" "$VAULT_PATH" --block-on high --json)"; then
-  BLOCKED=false
-else
-  BLOCKED=true
-fi
+RC=0
+OUTPUT="$(python3 "$CHECK_SCRIPT" "$VAULT_PATH" --block-on high --json)" || RC=$?
 
 TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # check_vault_privacy.py --json pretty-prints (indent=2, multi-line) -- compact it
 # so the log stays one JSON object per line, not one object spread across many.
-COMPACT_OUTPUT="$(printf '%s' "$OUTPUT" | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)))')"
-printf '{"timestamp": "%s", "blocked": %s, "result": %s}\n' "$TIMESTAMP" "$BLOCKED" "$COMPACT_OUTPUT" >> "$LOG_FILE"
+COMPACT_OUTPUT="$(printf '%s' "$OUTPUT" | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)))' 2>/dev/null)" || COMPACT_OUTPUT=""
+if [ -z "$COMPACT_OUTPUT" ]; then
+  # No usable result. Don't trust RC here: a Python traceback also exits 1,
+  # the same code as "found something".
+  STATUS=unknown
+  COMPACT_OUTPUT=null
+else
+  case "$RC" in
+    0) STATUS=clean ;;
+    1) STATUS=found ;;
+    *) STATUS=unknown ;;
+  esac
+fi
+BLOCKED=true
+[ "$STATUS" = clean ] && BLOCKED=false
+printf '{"timestamp": "%s", "status": "%s", "blocked": %s, "result": %s}\n' "$TIMESTAMP" "$STATUS" "$BLOCKED" "$COMPACT_OUTPUT" >> "$LOG_FILE"
 
 python3 "$PRUNE_SCRIPT" --log-file "$LOG_FILE" --retention-days "$RETENTION_DAYS" >&2
 
-if [ "$BLOCKED" = true ]; then
-  MESSAGE="wiki-privacy-audit: high-severity finding(s) in vault -- run /privacy-audit"
+if [ "$STATUS" != clean ]; then
+  if [ "$STATUS" = found ]; then
+    MESSAGE="wiki-privacy-audit: high-severity finding(s) in vault -- run /privacy-audit"
+    case "$COMPACT_OUTPUT" in
+      *'"complete": false'*) MESSAGE="$MESSAGE (some notes could not be read)" ;;
+    esac
+  else
+    MESSAGE="wiki-privacy-audit: could not check the whole vault, so this is NOT a clean result -- run /privacy-audit"
+  fi
   # Best-effort notification only -- never the finding's own text, just "go look."
   # Under a plain cron job (no DISPLAY/DBUS session), neither of these will fire;
   # the log file is the reliable signal there. Under a systemd --user timer or

@@ -122,6 +122,73 @@ class CronCheck(unittest.TestCase):
         proc = self._run(restrict_path=True)
         self.assertIn("run /privacy-audit", proc.stderr)
 
+    # -- "couldn't check" must be logged and announced as its own outcome --
+
+    def _run_with_notifier(self):
+        notify_log = os.path.join(self.tmp, "notify_send.calls")
+        _write_fake_bin(self.bin_dir, "notify-send", notify_log)
+        proc = self._run(restrict_path=True)
+        self.assertEqual(proc.returncode, 0)
+        lines = self._log_lines()  # raises if the log line isn't valid JSON
+        self.assertEqual(len(lines), 1)
+        said = ""
+        if os.path.exists(notify_log):
+            with open(notify_log) as f:
+                said = f.read()
+        return lines[0], said
+
+    def _assert_unknown(self, line, said):
+        self.assertEqual(line.get("status"), "unknown")
+        self.assertTrue(line["blocked"])  # never false when we couldn't check
+        self.assertIn("could not check", said)
+        self.assertNotIn("high-severity", said)
+
+    def test_clean_run_logs_status_clean(self):
+        self._write_note("notes.md", "nothing sensitive\n")
+        line, said = self._run_with_notifier()
+        self.assertEqual((line.get("status"), line["blocked"], said), ("clean", False, ""))
+
+    def test_finding_logs_status_found(self):
+        self._write_note("notes.md", "ssn 123-45-6789\n")
+        line, said = self._run_with_notifier()
+        self.assertEqual(line.get("status"), "found")
+        self.assertIn("high-severity", said)
+        self.assertNotIn("could not", said)
+
+    def test_unreadable_note_is_unknown(self):
+        self._write_note("notes.md", "nothing sensitive\n")
+        os.symlink(os.path.join(self.tmp, "missing"), os.path.join(self.vault, "locked.md"))
+        line, said = self._run_with_notifier()
+        self._assert_unknown(line, said)
+        self.assertEqual(line["result"]["unread"], ["locked.md"])
+
+    def test_finding_plus_unreadable_note_announces_both(self):
+        self._write_note("notes.md", "ssn 123-45-6789\n")
+        os.symlink(os.path.join(self.tmp, "missing"), os.path.join(self.vault, "locked.md"))
+        line, said = self._run_with_notifier()
+        self.assertEqual(line.get("status"), "found")
+        self.assertIn("high-severity", said)
+        self.assertIn("could not be read", said)
+
+    def test_empty_vault_is_unknown(self):
+        self._assert_unknown(*self._run_with_notifier())
+
+    def test_missing_vault_is_unknown_with_a_valid_log_line(self):
+        os.rmdir(self.vault)
+        line, said = self._run_with_notifier()
+        self._assert_unknown(line, said)
+        self.assertIsNone(line["result"])
+
+    def test_checker_crash_is_unknown_not_a_finding(self):
+        # A Python traceback exits 1, the same code as "found something".
+        self._write_note("notes.md", "nothing sensitive\n")
+        with open(os.path.join(self.bin_dir, "python3"), "w") as f:
+            f.write('#!/usr/bin/env bash\ncase "$1" in *check_vault_privacy.py) echo boom >&2; exit 1;; esac\n'
+                    f'exec "{sys.executable}" "$@"\n')
+        os.chmod(os.path.join(self.bin_dir, "python3"), 0o755)
+        line, said = self._run_with_notifier()
+        self._assert_unknown(line, said)
+
     def test_default_log_path_used_when_omitted(self):
         # Override HOME to a temp dir so this never touches the real user's
         # actual ~/.wiki-privacy-audit.log.

@@ -25,7 +25,8 @@ unattended on a schedule (not from an interactive Claude session). It:
   a third positional argument (`cron_check.sh <vault> <log-file> <retention-days>`)
   if a different window is wanted; there's no need to add external log rotation.
 - Best-effort fires a desktop notification via `notify-send` (Linux) if a
-  `high`-severity finding exists, falling back to stderr if no notifier is found
+  `high`-severity finding exists or the vault couldn't be fully checked, falling
+  back to stderr if no notifier is found
 - Always exits 0 regardless of findings — the log/notification carry the signal,
   not the process exit code — so this is safe to run under any scheduler without
   special failure handling
